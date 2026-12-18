@@ -1,8 +1,8 @@
-﻿using AimmyWPF.Class;
+﻿using Aimmy2.Theme;
+using AimmyWPF.Class;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
-using Aimmy2.Theme;
 
 namespace Aimmy2.UILibrary
 {
@@ -15,10 +15,18 @@ namespace Aimmy2.UILibrary
         private static readonly TimeSpan AnimationDuration = TimeSpan.FromMilliseconds(500);
         private bool _isEnabled = false;
 
-        public AToggle(string Text)
+        public AToggle(string Text, string? tooltip = null)
         {
             InitializeComponent();
             ToggleTitle.Content = Text;
+
+            if (!string.IsNullOrEmpty(tooltip))
+            {
+                var tt = new System.Windows.Controls.ToolTip { Content = tooltip };
+                if (TryFindResource("Tooltip") is Style style)
+                    tt.Style = style;
+                ToolTip = tt;
+            }
 
             // Subscribe to theme change events
             ThemeManager.ThemeChanged += OnThemeChanged;
@@ -50,6 +58,13 @@ namespace Aimmy2.UILibrary
         private Color GetCurrentColor()
         {
             return SwitchMoving.Background is SolidColorBrush brush ? brush.Color : DisableColor;
+        }
+
+        internal void SetInitialState(bool enabled)
+        {
+            _isEnabled = enabled;
+            SwitchMoving.Margin = new Thickness(0, 0, enabled ? -1 : 16, 0);
+            SwitchMoving.Background = new SolidColorBrush(enabled ? ThemeManager.ThemeColor : DisableColor);
         }
 
         public void EnableSwitch()

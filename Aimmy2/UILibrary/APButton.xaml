@@ -25,7 +25,8 @@
                        FontSize="13"
                        Margin="0,0,38,0" />
 
-                <Label Padding="10,10,10,10"
+                <Label x:Name="IconLabel"
+                       Padding="10,10,10,10"
                        FontFamily="Segoe MDL2 Assets"
                        Content="&#xE8B0;"
                        Foreground="#DDFFFFFF"
@@ -34,7 +35,7 @@
                        HorizontalAlignment="Right"
                        HorizontalContentAlignment="Right" />
 
-                <Button x:Name="Reader"
+                <Button x:Name="Reader" AutomationProperties.LabeledBy="{Binding ElementName=ButtonTitle}"
                         Background="{x:Null}"
                         BorderBrush="{x:Null}"
                         Padding="0,0,0,0"

@@ -361,3 +361,10 @@ MigrationBackup/
 
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
+/.claude
+/models
+/tests
+/Aimmy2.TrackerTests/*
+!/Aimmy2.TrackerTests/*.cs
+!/Aimmy2.TrackerTests/*.csproj
+/Aimmy2.TrackerTests

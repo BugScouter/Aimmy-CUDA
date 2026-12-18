@@ -1,20 +1,25 @@
-﻿using System.Drawing;
-using System.Drawing.Imaging;
-using System.Runtime.CompilerServices;
+using Microsoft.ML.OnnxRuntime;
 using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
+using System.Drawing;
+using System.Drawing.Imaging;
 
-namespace Aimmy2.AILogic
+namespace AILogic
 {
     public static class MathUtil
     {
-        // bit operations
-        private const uint SignMask32 = 0x80000000u;
-        private const uint ExpMask32 = 0x7F800000u;
-        private const uint MantMask32 = 0x007FFFFFu;
+        private static readonly ushort[] ByteToHalfBits = CreateByteToHalfTable();
 
-        private const uint SignMask16 = 0x8000u;
-        private const uint ExpMask16 = 0x7C00u;
-        private const uint MantMask16 = 0x03FFu;
+        private static ushort[] CreateByteToHalfTable()
+        {
+            var table = new ushort[256];
+            for (int i = 0; i < table.Length; i++)
+                table[i] = BitConverter.HalfToUInt16Bits((Half)(i / 255f));
+            return table;
+        }
 
         public static int CalculateNumDetections(int imageSize)
         {
@@ -25,277 +30,181 @@ namespace Aimmy2.AILogic
 
             return (stride8 * stride8) + (stride16 * stride16) + (stride32 * stride32);
         }
-        public static Func<double[], double[], double> L2Norm_Squared_Double = (x, y) =>
+
+        public static unsafe void BitmapToFloatArrayInPlace(Bitmap image, float[] result, int IMAGE_SIZE)
         {
-            double dist = 0f;
-            for (int i = 0; i < x.Length; i++)
-            {
-                dist += (x[i] - y[i]) * (x[i] - y[i]);
-            }
+            ArgumentNullException.ThrowIfNull(image);
+            ArgumentNullException.ThrowIfNull(result);
+            int size = IMAGE_SIZE;
+            int pixels = checked(size * size);
+            if (result.Length != checked(3 * pixels))
+                throw new ArgumentException("Expected three planar color channels.", nameof(result));
 
-            return dist;
-        };
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static float Distance(Prediction a, Prediction b)
-        {
-            float dx = a.ScreenCenterX - b.ScreenCenterX;
-            float dy = a.ScreenCenterY - b.ScreenCenterY;
-            return dx * dx + dy * dy;
-        }
-
-        // LUT = look up table
-        // REFERENCE: https://stackoverflow.com/questions/1089235/where-can-i-find-a-byte-to-float-lookup-table
-        // "In this case, the lookup table should be faster than using direct calculation. The more complex the math (trigonometry, etc.), the bigger the performance gain."
-        // although we used small calculations, something is better than nothing.
-        private static readonly float[] _byteToFloatLut = CreateByteToFloatLut();
-        private static float[] CreateByteToFloatLut()
-        {
-            var lut = new float[256];
-            for (int i = 0; i < 256; i++)
-                lut[i] = i / 255f;
-            return lut;
-        }
-
-        // this new function reduces gc pressure as i stopped using array.copy
-        // REFERENCE: https://www.codeproject.com/Articles/617613/Fast-Pixel-Operations-in-NET-With-and-Without-unsa
-        public static unsafe void BitmapToFloatArrayInPlace(Bitmap image, float[] result, int imageSize)
-        {
-            if (image == null) throw new ArgumentNullException(nameof(image));
-            if (result == null) throw new ArgumentNullException(nameof(result));
-            
-            //assumes square so dont feed it non-square images
-            int width = imageSize;
-            int height = imageSize;
-            int totalPixels = width * height;
-
-            // check if it has the right size
-            if (result.Length != 3 * totalPixels)
-                throw new ArgumentException($"result must be length {3 * totalPixels}", nameof(result));
-
-            if (image.Width != width || image.Height != height)
-                throw new ArgumentException($"Bitmap size ({image.Width}x{image.Height}) does not match expected size {width}x{height}.");
-            
-            //const float multiplier = 1f / 255f; kept for reference
-            var rect = new Rectangle(0, 0, width, height);
-
-            // Lock the bitmap
-            var bmpData = image.LockBits(rect, ImageLockMode.ReadOnly, image.PixelFormat);
+            var bits = image.LockBits(new Rectangle(0, 0, size, size), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
             try
             {
-                byte* basePtr = (byte*)bmpData.Scan0;
-                int stride = Math.Abs(bmpData.Stride); //handle negative stride, topdown vs bottomup
-
-                // array offsets for the three color channels
-                // 32gbpp format is hardcoded but 24bpp is just 3 bytes per pixel
-                const int bytesPerPixel = 4;
-                const int pixelsPerIteration = 4; // process 4 pixels at a time
-                
-                int rOffset = 0; // Red channel starts at index 0
-                int gOffset = totalPixels; // Green channel starts after red
-                int bOffset = totalPixels * 2; // Blue channel starts after green
-
-                // for very small images, parallel overhead is too high, so use sequential processing
-                bool useSequential = width <= 320; // (<=320 sequential)              
-
-                // prevent gc from moving the array while we are using it
-                fixed (float* dest = result)
-                {
-                    float* rPtr = dest + rOffset; //pointers to the start of each channel
-                    float* gPtr = dest + gOffset; //variables are arranged in RGB but its actually BGR.
-                    float* bPtr = dest + bOffset;
-
-                    if (!useSequential)
-                    {
-                        Parallel.For(0, height, (y) =>
-                        {
-                            byte* row = basePtr + (long)y * stride;
-                            int rowStart = y * width;
-                            int x = 0;
-
-                            int widthLimit = width - pixelsPerIteration + 1;
-                            // optimize for 4 pixels at a time
-                            // to remove loop overhead and (cache (?))
-                            for (; x < widthLimit; x += pixelsPerIteration)
-                            {
-                                int baseIdx = rowStart + x;
-                                byte* p = row + (x * bytesPerPixel);
-
-                                // bgr(a) values
-                                // windows bitmap uses BGR order
-
-                                // process 1st pixel / pixel 0 (16bytes)
-                                bPtr[baseIdx] = _byteToFloatLut[p[0]];
-                                gPtr[baseIdx] = _byteToFloatLut[p[1]];
-                                rPtr[baseIdx] = _byteToFloatLut[p[2]];
-                                //alpha is ignored
-
-                                // pixel 1
-                                bPtr[baseIdx + 1] = _byteToFloatLut[p[4]];
-                                gPtr[baseIdx + 1] = _byteToFloatLut[p[5]];
-                                rPtr[baseIdx + 1] = _byteToFloatLut[p[6]];
-                                // pixel 2
-                                bPtr[baseIdx + 2] = _byteToFloatLut[p[8]];
-                                gPtr[baseIdx + 2] = _byteToFloatLut[p[9]];
-                                rPtr[baseIdx + 2] = _byteToFloatLut[p[10]];
-                                // pixel 3
-                                bPtr[baseIdx + 3] = _byteToFloatLut[p[12]];
-                                gPtr[baseIdx + 3] = _byteToFloatLut[p[13]];
-                                rPtr[baseIdx + 3] = _byteToFloatLut[p[14]];
-
-                                p += 16; // move pointer 16 bytes forward (4 pixels * 4 bytes per pixel)
-                            }
-
-                            // handle the rest of the pixels when width is not divisible by 4
-                            for (; x < width; x++)
-                            {
-                                int idx = rowStart + x;
-                                byte* p = row + (x * bytesPerPixel);
-
-                                // process by BGR(a) value like before
-                                bPtr[idx] = _byteToFloatLut[p[0]];
-                                gPtr[idx] = _byteToFloatLut[p[1]];
-                                rPtr[idx] = _byteToFloatLut[p[2]];
-                            }
-                        });
-                    }
-                    else
-                    {
-                        //handle it sequentially for small images (<=320 width) (120, 320, idk)
-                        for (int y = 0; y < height; y++)
-                        {
-                            byte* row = basePtr + (long)y * stride;
-                            int rowStart = y * width;
-                            int x = 0;
-                            int widthLimit = width - pixelsPerIteration + 1;
-
-                            for (; x < widthLimit; x += pixelsPerIteration)
-                            {
-                                int baseIdx = rowStart + x;
-                                byte* p = row + (x * bytesPerPixel);
-
-                                bPtr[baseIdx] = _byteToFloatLut[p[0]];
-                                gPtr[baseIdx] = _byteToFloatLut[p[1]];
-                                rPtr[baseIdx] = _byteToFloatLut[p[2]];
-
-                                bPtr[baseIdx + 1] = _byteToFloatLut[p[4]];
-                                gPtr[baseIdx + 1] = _byteToFloatLut[p[5]];
-                                rPtr[baseIdx + 1] = _byteToFloatLut[p[6]];
-
-                                bPtr[baseIdx + 2] = _byteToFloatLut[p[8]];
-                                gPtr[baseIdx + 2] = _byteToFloatLut[p[9]];
-                                rPtr[baseIdx + 2] = _byteToFloatLut[p[10]];
-
-                                bPtr[baseIdx + 3] = _byteToFloatLut[p[12]];
-                                gPtr[baseIdx + 3] = _byteToFloatLut[p[13]];
-                                rPtr[baseIdx + 3] = _byteToFloatLut[p[14]];
-                            }
-
-                            // handle the rest of the pixels when width is not divisible by 4
-                            for (; x < width; x++)
-                            {
-                                int idx = rowStart + x;
-                                byte* p = row + (x * bytesPerPixel);
-                                bPtr[idx] = _byteToFloatLut[p[0]];
-                                gPtr[idx] = _byteToFloatLut[p[1]];
-                                rPtr[idx] = _byteToFloatLut[p[2]];
-                            }
-                        }
-                    }
-                }
+                BgraToFloatArrayInPlace((byte*)bits.Scan0, bits.Stride, new Rectangle(0, 0, size, size),
+                    Point.Empty, false, result, size);
             }
             finally
             {
-                //unlock the bitmap finally
-                image.UnlockBits(bmpData);
+                image.UnlockBits(bits);
             }
         }
 
-        #region Half-precision float conversion
-        // references: https://devblogs.microsoft.com/dotnet/introducing-the-half-type/
-        // https://stackoverflow.com/questions/76799117/how-to-convert-a-float-to-a-half-type-and-the-other-way-around-in-c (in C)
-        // https://stackoverflow.com/questions/3026441/float32-to-float16
-        // I would just like to say now, that python users are extremely lucky: https://onnxruntime.ai/docs/performance/model-optimizations/float16.html
-
-        /// convert single-precision (32-bit) float to half-precision (16-bit) float stored in ushort
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static ushort FloatToHalfBits(float f)
+        internal static unsafe void BgraToFloatArrayInPlace(byte* scan0, int stride, Rectangle visible,
+            Point destination, bool maskThirdPerson, float[] result, int imageSize)
         {
-            uint fbits = BitConverter.SingleToUInt32Bits(f);
-            uint sign = (fbits >> 16) & SignMask16;
-            uint val = fbits & ~SignMask32;
-
-            // exactly equal means infinity otherwise its NaN
-            // NaN / Inf
-            if (val >= ExpMask32)
+            int pixels = checked(imageSize * imageSize);
+            // Windows BGRA pixels are little-endian. Convert whole SIMD vectors into planar RGB.
+            var mask = new Vector<uint>(255);
+            const float scale = 1f / 255f;
+            var multiplier = new Vector<float>(scale);
+            for (int y = 0; y < imageSize; y++)
             {
-                if (val == ExpMask32)
-                    return (ushort)(sign | ExpMask16); // Inf
+                int offset = y * imageSize;
+                bool visibleRow = y >= destination.Y && y < destination.Y + visible.Height;
+                int right = visibleRow ? destination.X + visible.Width : 0;
+                int left = visibleRow ? destination.X : 0;
+                if (maskThirdPerson && y >= imageSize - imageSize / 2)
+                    left = Math.Min(right, Math.Max(left, imageSize / 2));
 
-                // NaN: preserve top mantissa bits
-                return (ushort)(sign | ExpMask16 | ((fbits & MantMask32) >> 13));
-            }
-
-            // Too small for normalized half
-            if (val < 0x38800000u) // (113 << 23) 
-            {
-                // subnormal half
-                uint mant = (fbits & MantMask32) | (1u << 23);
-                int shift = (113 - (int)(fbits >> 23));
-
-                if (shift < 24)
+                if (left != 0 || right != imageSize)
                 {
-                    uint res = (mant + (1u << (shift - 1)) + ((mant >> shift) & 1u)) >> shift;
-                    return (ushort)(sign | (res & MantMask16));
+                    for (int plane = 0; plane < 3; plane++)
+                    {
+                        int start = plane * pixels + offset;
+                        result.AsSpan(start, left).Clear();
+                        result.AsSpan(start + right, imageSize - right).Clear();
+                    }
                 }
-
-                return (ushort)sign; // underflow to zero
+                if (left == right) continue;
+                var row = new ReadOnlySpan<uint>(scan0 + (long)y * stride, right);
+                int x = left;
+                if (Vector.IsHardwareAccelerated)
+                {
+                    for (; x <= right - Vector<uint>.Count; x += Vector<uint>.Count)
+                    {
+                        var colors = new Vector<uint>(row.Slice(x));
+                        (Vector.ConvertToSingle((colors >> 16) & mask) * multiplier).CopyTo(result, offset + x);
+                        (Vector.ConvertToSingle((colors >> 8) & mask) * multiplier).CopyTo(result, pixels + offset + x);
+                        (Vector.ConvertToSingle(colors & mask) * multiplier).CopyTo(result, 2 * pixels + offset + x);
+                    }
+                }
+                for (; x < right; x++)
+                {
+                    uint color = row[x];
+                    result[offset + x] = ((color >> 16) & 255) * scale;
+                    result[pixels + offset + x] = ((color >> 8) & 255) * scale;
+                    result[2 * pixels + offset + x] = (color & 255) * scale;
+                }
             }
-
-            // Normalized
-            uint exp = ((fbits >> 23) - 127 + 15) & 0x1Fu;
-            uint mantissa = (fbits >> 13) & MantMask16;
-            return (ushort)(sign | (exp << 10) | mantissa); // store as 16 bit
         }
 
-        ///  convert half-precision (16-bit) float stored in ushort to single-precision (32-bit) float
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static float HalfBitsToFloat(ushort h)
+        public static unsafe void BitmapToHalfArrayInPlace(Bitmap image, Float16[] result, int IMAGE_SIZE)
         {
-            uint sign = (uint)(h & SignMask16) << 16;
-            uint exp = (uint)(h & ExpMask16) >> 10;
-            uint mant = (uint)(h & MantMask16);
+            ArgumentNullException.ThrowIfNull(image);
+            ArgumentNullException.ThrowIfNull(result);
+            int size = IMAGE_SIZE;
+            int pixels = checked(size * size);
+            if (result.Length != checked(3 * pixels))
+                throw new ArgumentException("Expected three planar color channels.", nameof(result));
 
-            uint fbits;
-
-            if (exp == 0)
+            var bits = image.LockBits(new Rectangle(0, 0, size, size), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try
             {
-                if (mant == 0)
-                {
-                    fbits = sign; // Zero
-                }
-                else
-                {
-                    // normalize with bit scan
-                    int shift = BitOperations.LeadingZeroCount(mant) - 21; // adjust to align to float mantissa
-                    mant <<= shift;
-                    uint exp32 = (uint)(127 - 14 - shift); // 127 bias - 15 bias + 1
-                    fbits = sign | (exp32 << 23) | ((mant & MantMask16) << 13);
-                }
+                BgraToHalfArrayInPlace((byte*)bits.Scan0, bits.Stride, new Rectangle(0, 0, size, size),
+                    Point.Empty, false, result, size);
             }
-            else if (exp == 0x1F)
+            finally
             {
-                // Inf or NaN
-                fbits = sign | ExpMask32 | (mant << 13);
+                image.UnlockBits(bits);
             }
-            else
-            {
-                uint exp32 = exp - 15 + 127;
-                fbits = sign | (exp32 << 23) | (mant << 13);
-            }
-
-            return BitConverter.UInt32BitsToSingle(fbits);
         }
-        #endregion
 
+        internal static unsafe void BgraToHalfArrayInPlace(byte* scan0, int stride, Rectangle visible,
+            Point destination, bool maskThirdPerson, Float16[] result, int imageSize)
+        {
+            int pixels = checked(imageSize * imageSize);
+            Span<ushort> bits = MemoryMarshal.Cast<Float16, ushort>(result);
+            ushort[] lut = ByteToHalfBits;
+            for (int y = 0; y < imageSize; y++)
+            {
+                int offset = y * imageSize;
+                bool visibleRow = y >= destination.Y && y < destination.Y + visible.Height;
+                int right = visibleRow ? destination.X + visible.Width : 0;
+                int left = visibleRow ? destination.X : 0;
+                if (maskThirdPerson && y >= imageSize - imageSize / 2)
+                    left = Math.Min(right, Math.Max(left, imageSize / 2));
+
+                if (left != 0 || right != imageSize)
+                {
+                    for (int plane = 0; plane < 3; plane++)
+                    {
+                        int start = plane * pixels + offset;
+                        result.AsSpan(start, left).Clear();
+                        result.AsSpan(start + right, imageSize - right).Clear();
+                    }
+                }
+                if (left == right) continue;
+                byte* pixel = scan0 + (long)y * stride + left * 4;
+                var red = bits.Slice(offset, right);
+                var green = bits.Slice(pixels + offset, right);
+                var blue = bits.Slice(2 * pixels + offset, right);
+                int x = left;
+                if (Avx2.IsSupported)
+                {
+                    var channelMask = Vector256.Create(255u);
+                    fixed (ushort* redRow = red)
+                    {
+                        for (; x <= right - 8; x += 8, pixel += 32)
+                        {
+                            var colors = Vector256.Load((uint*)pixel);
+                            var r = Avx2.And(Avx2.ShiftRightLogical(colors, 16), channelMask);
+                            var g = Avx2.And(Avx2.ShiftRightLogical(colors, 8), channelMask);
+                            var b = Avx2.And(colors, channelMask);
+                            ushort* output = redRow + x;
+                            NormalizedByteToHalfBits(r).Store(output);
+                            NormalizedByteToHalfBits(g).Store(output + pixels);
+                            NormalizedByteToHalfBits(b).Store(output + 2 * pixels);
+                        }
+                    }
+                }
+                for (; x <= right - 4; x += 4, pixel += 16)
+                {
+                    red[x] = lut[pixel[2]];
+                    green[x] = lut[pixel[1]];
+                    blue[x] = lut[pixel[0]];
+                    red[x + 1] = lut[pixel[6]];
+                    green[x + 1] = lut[pixel[5]];
+                    blue[x + 1] = lut[pixel[4]];
+                    red[x + 2] = lut[pixel[10]];
+                    green[x + 2] = lut[pixel[9]];
+                    blue[x + 2] = lut[pixel[8]];
+                    red[x + 3] = lut[pixel[14]];
+                    green[x + 3] = lut[pixel[13]];
+                    blue[x + 3] = lut[pixel[12]];
+                }
+                for (; x < right; x++, pixel += 4)
+                {
+                    red[x] = lut[pixel[2]];
+                    green[x] = lut[pixel[1]];
+                    blue[x] = lut[pixel[0]];
+                }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static Vector128<ushort> NormalizedByteToHalfBits(Vector256<uint> channel)
+        {
+            var normalized = Avx.Multiply(Avx.ConvertToVector256Single(channel.AsInt32()), Vector256.Create(1f / 255f));
+            // Every nonzero byte / 255 is a normal half and none is a rounding midpoint.
+            // Rebase the exponent and round away the low 13 mantissa bits. The pack clamps zero's negative result to zero.
+            const int exponentBias = (127 - 15) << 23;
+            const int roundingBias = 1 << 12;
+            var rounded = Avx2.Add(normalized.AsInt32(), Vector256.Create(roundingBias - exponentBias));
+            var halfBits = Avx2.ShiftRightArithmetic(rounded, 13);
+            return Sse41.PackUnsignedSaturate(halfBits.GetLower(), halfBits.GetUpper());
+        }
     }
 }

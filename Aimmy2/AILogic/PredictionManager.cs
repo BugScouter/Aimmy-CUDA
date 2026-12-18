@@ -1,123 +1,134 @@
-﻿using Accord.Statistics.Running;
-using Class;
+using System.Diagnostics;
+using System.Drawing;
 
 namespace AILogic
 {
-    internal class KalmanPrediction
+    internal abstract class MotionPredictor
     {
-        public struct Detection
+        private long? _last;
+        private long _changedX, _changedY;
+        private PointF _observed, _prediction;
+
+        internal void Reset() => _last = null;
+
+        internal PointF Update(PointF point, long timestamp, double lead)
         {
-            public int X;
-            public int Y;
-            public DateTime Timestamp;
-        }
-
-        private readonly KalmanFilter2D kalmanFilter = new KalmanFilter2D();
-        private DateTime lastFilterUpdateTime = DateTime.UtcNow;
-
-        public void UpdateKalmanFilter(Detection detection)
-        {
-            kalmanFilter.Push(detection.X, detection.Y);
-            lastFilterUpdateTime = DateTime.UtcNow;
-        }
-
-        public Detection GetKalmanPosition()
-        {
-            double timeStep = (DateTime.UtcNow - lastFilterUpdateTime).TotalSeconds;
-
-            double predictedX = kalmanFilter.X + kalmanFilter.XAxisVelocity * timeStep;
-            double predictedY = kalmanFilter.Y + kalmanFilter.YAxisVelocity * timeStep;
-
-            return new Detection { X = (int)predictedX, Y = (int)predictedY };
-        }
-    }
-
-    internal class WiseTheFoxPrediction
-    {
-        /// <summary>
-        /// Proof of Concept Prediction as written by @wisethef0x
-        /// "Exponential Moving Average"
-        /// </summary>
-        public struct WTFDetection
-        {
-            public int X;
-            public int Y;
-            public DateTime Timestamp;
-        }
-
-        private DateTime lastUpdateTime;
-        private const double alpha = 0.5; // Smoothing factor, adjust as necessary
-
-        private double emaX;
-        private double emaY;
-
-        public WiseTheFoxPrediction()
-        {
-            lastUpdateTime = DateTime.UtcNow;
-        }
-
-        public void UpdateDetection(WTFDetection detection)
-        {
-            emaX = lastUpdateTime == DateTime.MinValue ? detection.X : alpha * detection.X + (1 - alpha) * emaX;
-            emaY = lastUpdateTime == DateTime.MinValue ? detection.Y : alpha * detection.Y + (1 - alpha) * emaY;
-
-            lastUpdateTime = DateTime.UtcNow;
-        }
-
-        public WTFDetection GetEstimatedPosition()
-        {
-            return new WTFDetection { X = (int)emaX, Y = (int)emaY };
-        }
-    }
-
-    internal class ShalloePredictionV2
-    {
-        public static List<int> xValues = [];
-        public static List<int> yValues = [];
-
-        public static int AmountCount = 2;
-
-        public static void AddValues(int x, int y)
-        {
-            if (xValues.Count >= AmountCount)
+            if (_last is not long previous)
             {
-                xValues.RemoveAt(0);
+                Initialize(point, timestamp);
+                _changedX = _changedY = timestamp;
+                _prediction = point;
             }
-            if (yValues.Count >= AmountCount)
+            else
             {
-                yValues.RemoveAt(0);
+                if (timestamp <= previous) return _prediction;
+                var estimate = Estimate(point, timestamp, Stopwatch.GetElapsedTime(previous, timestamp).TotalSeconds, lead);
+                _prediction = new PointF(LimitLead(point.X, _observed.X, estimate.X, timestamp, ref _changedX),
+                    LimitLead(point.Y, _observed.Y, estimate.Y, timestamp, ref _changedY));
             }
-            xValues.Add(x);
-            yValues.Add(y);
+
+            _last = timestamp;
+            _observed = point;
+            return _prediction;
         }
 
-        public static int GetSPX()
+        private static float LimitLead(float current, float previous, float estimate, long time, ref long lastChange)
         {
-            return (int)(xValues.Average() * AmountCount + WinAPICaller.GetCursorPosition().X);
+            if (current != previous)
+            {
+                lastChange = time;
+                if ((current > previous && estimate < current) || (current < previous && estimate > current))
+                    return current;
+            }
+            else if (Stopwatch.GetElapsedTime(lastChange, time).TotalMilliseconds >= 33)
+                return current;
+            return estimate;
         }
 
-        public static int GetSPY()
+        protected abstract void Initialize(PointF point, long timestamp);
+        protected abstract PointF Estimate(PointF point, long timestamp, double dt, double lead);
+    }
+
+    internal sealed class KalmanPrediction : MotionPredictor
+    {
+        private double _x, _y, _vx, _vy;
+        // Both axes use the same position/velocity covariance and measurement variance.
+        private double _pp, _pv, _vv;
+
+        protected override void Initialize(PointF point, long timestamp)
         {
-            return (int)(yValues.Average() * AmountCount + WinAPICaller.GetCursorPosition().Y);
+            _x = point.X;
+            _y = point.Y;
+            _vx = _vy = _pv = 0;
+            _pp = 1;
+            _vv = 10000;
+        }
+
+        protected override PointF Estimate(PointF point, long timestamp, double dt, double lead)
+        {
+            // Constant velocity model with continuous acceleration noise.
+            const double noise = 24000;
+            double pp = _pp + dt * (2 * _pv + dt * _vv) + noise * dt * dt * dt / 3;
+            double pv = _pv + dt * _vv + noise * dt * dt / 2;
+            double positionGain = pp / (pp + 0.5);
+            double velocityGain = pv / (pp + 0.5);
+            _x += _vx * dt;
+            _y += _vy * dt;
+            double dx = point.X - _x, dy = point.Y - _y;
+            _x += positionGain * dx;
+            _y += positionGain * dy;
+            _vx = Math.Clamp(_vx + velocityGain * dx, -5000, 5000);
+            _vy = Math.Clamp(_vy + velocityGain * dy, -5000, 5000);
+            _pp = (1 - positionGain) * pp;
+            _pv = (1 - positionGain) * pv;
+            _vv += noise * dt - velocityGain * pv;
+            return new PointF((float)(_x + _vx * lead), (float)(_y + _vy * lead));
         }
     }
 
-    //internal class HoodPredict
-    //{
-    //    public static List<int> xValues = [];
-    //    public static List<int> yValues = [];
+    internal sealed class WiseTheFoxPrediction : MotionPredictor
+    {
+        private double _x, _y, _vx, _vy;
 
-    //    public static int AmountCount = 2;
+        protected override void Initialize(PointF point, long timestamp)
+        {
+            _x = point.X;
+            _y = point.Y;
+            _vx = _vy = 0;
+        }
 
-    //    public static int GetHPX(int CurrentX, int PrevX)
-    //    {
-    //        int CurrentTime = DateTime.Now.Millisecond;
-    //        return 1;
-    //    }
+        protected override PointF Estimate(PointF point, long timestamp, double dt, double lead)
+        {
+            double alpha = 1 - Math.Pow(0.5, 60 * dt);
+            double dx = alpha * (point.X - _x), dy = alpha * (point.Y - _y);
+            _vx += alpha * (dx / dt - _vx);
+            _vy += alpha * (dy / dt - _vy);
+            _x += dx;
+            _y += dy;
+            return new PointF((float)(_x + _vx * lead), (float)(_y + _vy * lead));
+        }
+    }
 
-    //    public static int GetSPY()
-    //    {
-    //        return (int)(((Queryable.Average(yValues.AsQueryable()) * AmountCount) + WinAPICaller.GetCursorPosition().Y));
-    //    }
-    //}
+    internal sealed class ShalloePredictionV2 : MotionPredictor
+    {
+        private readonly Queue<(long Time, PointF Position)> _history = new();
+        protected override void Initialize(PointF point, long timestamp)
+        {
+            _history.Clear();
+            _history.Enqueue((timestamp, point));
+        }
+
+        protected override PointF Estimate(PointF point, long timestamp, double dt, double multiplier)
+        {
+            // Preserve the old five-frame window and lead units at the 60 Hz reference rate.
+            while (_history.Count > 1 && Stopwatch.GetElapsedTime(_history.Peek().Time, timestamp).TotalSeconds > 5.0 / 60)
+                _history.Dequeue();
+            var oldest = _history.Peek();
+            _history.Enqueue((timestamp, point));
+            double window = Stopwatch.GetElapsedTime(oldest.Time, timestamp).TotalSeconds;
+            double factor = multiplier / (60 * window);
+            return new PointF(point.X + (float)((point.X - oldest.Position.X) * factor),
+                point.Y + (float)((point.Y - oldest.Position.Y) * factor));
+        }
+    }
 }

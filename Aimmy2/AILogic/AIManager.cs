@@ -1,24 +1,36 @@
-﻿using AILogic;
+using AILogic;
 using Aimmy2.Class;
 using Class;
 using InputLogic;
 using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
-using Other;
+using Newtonsoft.Json.Linq;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
+using System.Windows;
 using Visuality;
-using static Aimmy2.AILogic.MathUtil;
+using static AILogic.MathUtil;
 using static Other.LogManager;
 
 namespace Aimmy2.AILogic
 {
     internal class AIManager : IDisposable
     {
+        private static readonly TimeSpan BenchmarkWarmupMinimumDuration = TimeSpan.FromSeconds(5);
+        private static readonly TimeSpan BenchmarkWarmupMaximumDuration = TimeSpan.FromSeconds(20);
+        private static readonly TimeSpan BenchmarkSampleDuration = TimeSpan.FromSeconds(10);
+        private const int BenchmarkWarmupMinimumInferences = 30;
+        private const int BenchmarkStabilityWindow = 8;
+        private const int DetectionHideDebounceMilliseconds = 20;
+
         #region Variables
+
+        private int _currentImageSize;
         private readonly object _sizeLock = new object();
         private volatile bool _sizeChangePending = false;
 
@@ -29,211 +41,202 @@ namespace Aimmy2.AILogic
                 _sizeChangePending = true;
             }
         }
-        // Models
-        private int IMAGE_SIZE => _currentImageSize;
-        private int _currentImageSize;
+
+        // Dynamic properties instead of constants
+        public int IMAGE_SIZE => _currentImageSize;
+
+        private int NUM_DETECTIONS { get; set; } = 8400; // Will be set dynamically for dynamic models
+        private bool IsDynamicModel { get; set; } = false;
+        private IReadOnlyDictionary<string, NodeMetadata>? _sourceInputs;
+
+        // Public static property to check if current loaded model is dynamic
+        public static bool CurrentModelIsDynamic { get; private set; } = false;
+
+        private int ModelFixedSize { get; set; } = 640; // Store the fixed size for non-dynamic models
+        private int NUM_CLASSES { get; set; } = 1;
+
+        private Dictionary<int, string> _modelClasses = new Dictionary<int, string>
+        {
+            { 0, "enemy" }
+        };
+
+        public Dictionary<int, string> ModelClasses => _modelClasses; // apparently this is better than making _modelClasses public
+
+        public static event Action<Dictionary<int, string>>? ClassesUpdated;
+
+        public static event Action<int>? ImageSizeUpdated;
+
+        public static event Action<bool>? DynamicModelStatusChanged;
 
         private const int SAVE_FRAME_COOLDOWN_MS = 500;
-        //predictions
+
+        private Task _pendingSave = Task.CompletedTask;
         private DateTime lastSavedTime = DateTime.MinValue;
-        private RectangleF LastDetectionBox;
-        private KalmanPrediction kalmanPrediction;
-        private WiseTheFoxPrediction wtfpredictionManager;
+        private List<string>? _outputNames;
 
-        // Display-aware properties
-        private int ScreenWidth => DisplayManager.ScreenWidth;
-        private int ScreenHeight => DisplayManager.ScreenHeight;
-        private int ScreenLeft => DisplayManager.ScreenLeft;
-        private int ScreenTop => DisplayManager.ScreenTop;
-        private readonly OverlayManager _overlayManager;
+        private readonly RunOptions? _modeloptions;
+        private InferenceSession? _onnxModel;
+        private readonly string _modelPath;
+        private bool _usingGpu;
 
-        // Ai loop
         private Task? _aiLoopTask;
-        private CancellationTokenSource? _cts;
+        private CancellationTokenSource? _aiLoopCancellation;
         private volatile bool _isAiLoopRunning;
-
-        // For Auto-Labelling Data System
-        private bool PlayerFound = false;
-
-        // Sticky-Aim 
-        private Prediction _currentTarget = null;
-        private int _consecutiveFramesWithoutTarget = 0;
-        private const int MAX_FRAMES_WITHOUT_TARGET = 2; // Allow 2 frames of target loss
-        //private const float TARGET_MATCH_THRESHOLD = 50f; (now is a slider, Dictionary.sliderSettings["Sticky Aim Threshold"])
-
-        private double CenterXTranslated = 0;
-        private double CenterYTranslated = 0;
-
-        // For Shall0e's Prediction Method
-        private int PrevX = 0;
-        private int PrevY = 0;
+        private volatile bool _benchmarkMode;
+        private volatile bool _suppressOutputActions;
+        private volatile bool _lastPredictionRanInference;
+        private readonly SemaphoreSlim _inferenceGate = new(1, 1);
+        private volatile bool _disposed;
 
         // Benchmarking
-        private int iterationCount = 0;
-        private long totalTime = 0;
+        private int _liveInferences;
 
+        private int _liveSelections;
+        private int _framesWithCandidates;
+        private int _framesAwaitingMatch;
+        private double _liveSeconds;
+        private DetectedPlayerWindow? _visibleOverlay;
+        private long _lastDisplayTimestamp;
+        private bool _displayMissPending;
 
-        //AI Detection Coordinates
-        private int detectedX { get; set; }
-        private int detectedY { get; set; }
-
-        // current target
         public double AIConf = 0;
-        private static int targetX, targetY;
-
-        // Pre-calculated values - now dynamic
-        private float _scaleX => ScreenWidth / (float)IMAGE_SIZE;
-        private float _scaleY => ScreenHeight / (float)IMAGE_SIZE;
 
         // Tensor reuse (model inference)
-        private float[]? _reusableInputArray;
-        private DenseTensor<float>? _reusableTensor;
+        private FixedModelBuffers? _fixedModelBuffers;
+
+        private float[]? _reusableFloatInput;
+        private Float16[]? _reusableHalfInput;
+        private bool _halfOutput;
         private List<NamedOnnxValue>? _reusableInputs;
 
-        private ushort[]? _inputU16Buffer;
-        private ushort[]? _outputU16Buffer;
-        private float[]? _outputFloatBuffer; // used when output element type == float
-
-        private TensorElementType _modelInputElementType = TensorElementType.Float;
-        private TensorElementType _modelOutputElementType = TensorElementType.Float;
-
-        private OrtIoBinding _ioBinding;
-        private OrtValue _inputOrtValue;
-        private OrtValue _outputOrtValue;
-        private bool _ioBindingInitialized = false;
-        private readonly object _ioBindingLock = new object();
-
         // Benchmarking
-        private readonly Dictionary<string, BenchmarkData> _benchmarks = new();
-        private readonly object _benchmarkLock = new();
+        private readonly ThreadLocal<Dictionary<string, BenchmarkData>> _benchmarks = new(() => new(), trackAllValues: true);
 
         private readonly CaptureManager _captureManager = new();
-        private ModelManager _modelManager = new();
+        private bool _trackingActive;
+        private bool _observing;
+        private int _releaseVersion;
+        private readonly KalmanPrediction kalmanPrediction = new();
+        private readonly ShalloePredictionV2 shalloePrediction = new();
+        private readonly WiseTheFoxPrediction wtfpredictionManager = new();
+        private string? _motionMethod;
+
+        private readonly TriggerButton _trigger = new(MouseManager.GetMouseActions, ex => Log(LogLevel.Error, $"Trigger pulse failed: {ex.Message}"));
+
+        private void ResetMotion()
+        {
+            MouseManager.ResetMovement();
+            kalmanPrediction.Reset();
+            wtfpredictionManager.Reset();
+            shalloePrediction.Reset();
+        }
+
+        private readonly StickyAimSelector _stickyAimSelector = new();
+        private PredictionFilter.FrameBuffer? _predictionBuffer;
+        private readonly Func<RectangleF, Vector2> _aimPoint;
+        private bool _percentX, _percentY;
+        private double _xPercent, _yPercent, _xOffset, _yOffset;
+        private string _alignment = "";
+        public Task<bool> InitializationTask { get; }
+        public bool IsLoaded => _onnxModel != null && _outputNames != null;
+
         #endregion Variables
 
         #region Benchmarking
 
         private class BenchmarkData
         {
-            public long TotalTime { get; set; }
+            public double TotalTime { get; set; }
             public int CallCount { get; set; }
-            public long MinTime { get; set; } = long.MaxValue;
-            public long MaxTime { get; set; }
+            public double MinTime { get; set; } = double.MaxValue;
+            public double MaxTime { get; set; }
+            public long OverFrameBudget { get; set; }
             public double AverageTime => CallCount > 0 ? (double)TotalTime / CallCount : 0;
         }
 
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private IDisposable Benchmark(string name)
+        private BenchmarkScope Benchmark(string name) => new(this, name);
+
+        private readonly struct BenchmarkScope(AIManager manager, string name) : IDisposable
         {
-            return new BenchmarkScope(this, name);
+            private readonly long _start = Stopwatch.GetTimestamp();
+
+            public void Dispose() => manager.RecordBenchmark(name, Stopwatch.GetElapsedTime(_start).TotalMilliseconds);
         }
 
-        private class BenchmarkScope : IDisposable
+        private void RecordBenchmark(string name, double elapsedMs)
         {
-            private readonly AIManager _manager;
-            private readonly string _name;
-            private readonly Stopwatch _sw;
-
-            public BenchmarkScope(AIManager manager, string name)
+            var benchmarks = _benchmarks.Value!;
+            if (!benchmarks.TryGetValue(name, out var data))
             {
-                _manager = manager;
-                _name = name;
-                _sw = Stopwatch.StartNew();
+                data = new BenchmarkData();
+                benchmarks[name] = data;
             }
 
-            public void Dispose()
-            {
-                _sw.Stop();
-                _manager.RecordBenchmark(_name, _sw.ElapsedMilliseconds);
-            }
+            data.TotalTime += elapsedMs;
+            data.CallCount++;
+            if (elapsedMs > 1000.0 / 60) data.OverFrameBudget++;
+            data.MinTime = Math.Min(data.MinTime, elapsedMs);
+            data.MaxTime = Math.Max(data.MaxTime, elapsedMs);
         }
 
-        private void RecordBenchmark(string name, long elapsedMs)
+        private void PrintBenchmarks()
         {
-            lock (_benchmarkLock)
+            // DisposeResources has joined the live loop and acquired the inference gate.
+            var totals = new Dictionary<string, BenchmarkData>();
+            foreach (var writer in _benchmarks.Values)
+            foreach (var (name, sample) in writer)
             {
-                if (!_benchmarks.TryGetValue(name, out var data))
-                {
-                    data = new BenchmarkData();
-                    _benchmarks[name] = data;
-                }
-
-                data.TotalTime += elapsedMs;
-                data.CallCount++;
-                data.MinTime = Math.Min(data.MinTime, elapsedMs);
-                data.MaxTime = Math.Max(data.MaxTime, elapsedMs);
+                if (!totals.TryGetValue(name, out var sum)) totals[name] = sum = new();
+                sum.TotalTime += sample.TotalTime;
+                sum.CallCount += sample.CallCount;
+                sum.OverFrameBudget += sample.OverFrameBudget;
+                sum.MinTime = Math.Min(sum.MinTime, sample.MinTime);
+                sum.MaxTime = Math.Max(sum.MaxTime, sample.MaxTime);
             }
-        }
-
-        public void PrintBenchmarks()
-        {
-            lock (_benchmarkLock)
+            var lines = new List<string>
             {
-                var lines = new List<string>
-                {
-                    "=== AIManager Performance Benchmarks ==="
-                };
+                "=== AIManager Performance Benchmarks ==="
+            };
 
-                foreach (var kvp in _benchmarks.OrderBy(x => x.Key))
-                {
-                    var data = kvp.Value;
-                    lines.Add($"{kvp.Key}: Avg={data.AverageTime:F2}ms, Min={data.MinTime}ms, Max={data.MaxTime}ms, Count={data.CallCount}");
-                }
-                var overallFps = iterationCount > 0 && totalTime > 0 ? 1000.0 * iterationCount / totalTime : 0;
-
-                lines.Add($"Overall FPS: {overallFps:F2}");
-
-                //File.WriteAllLines("AIManager_Benchmarks.txt", lines);
-
-                Log(LogLevel.Info, string.Join(Environment.NewLine, lines));
+            foreach (var kvp in totals.OrderBy(x => x.Key))
+            {
+                var data = kvp.Value;
+                lines.Add($"{kvp.Key}: Avg={data.AverageTime:F2}ms, Min={data.MinTime:F2}ms, Max={data.MaxTime:F2}ms, Count={data.CallCount}, >16.7ms={data.OverFrameBudget}");
             }
+
+            if (_captureManager.SlowestReadback is { } readback) lines.Add(readback);
+            lines.Add(_captureManager.ReadbackCounts);
+            lines.Add($"Frames with eligible detections: {_framesWithCandidates}/{_liveInferences}, with detections but no sticky match: {_framesAwaitingMatch}");
+            lines.Add($"Active inference FPS: {(_liveSeconds > 0 ? _liveInferences / _liveSeconds : 0):F2}, selected frames: {_liveSelections}/{_liveInferences}");
+
+            Log(LogLevel.Info, string.Join(Environment.NewLine, lines));
         }
 
         #endregion Benchmarking
 
         public AIManager(string modelPath)
         {
-            _overlayManager = new OverlayManager(Dictionary.DetectedPlayerOverlay);
-            _modelManager = new();
+            _modelPath = modelPath;
+            _aimPoint = GetFrameAimPoint;
 
             // Initialize the cached image size
-            _currentImageSize = int.Parse(Dictionary.dropdownState["Image Size"]);
+            _currentImageSize = AimSettings.ImageSize;
 
-            // Initialize DXGI capture for current display
-            if (Dictionary.dropdownState["Screen Capture Method"] == "DirectX")
-            {
-                _captureManager.InitializeDxgiDuplication();
-            }
+            _modeloptions = new RunOptions();
 
-            kalmanPrediction = new KalmanPrediction();
-            wtfpredictionManager = new WiseTheFoxPrediction();
-
-            _modelManager.modelOptions = new RunOptions();
-
-
-            // Attempt to load via CUDA (else fallback to CPU)
-            _ = InitializeModel(modelPath);
+            // Attempt to load via CUDA/TensorRT (else fallback to CPU)
+            InitializationTask = Task.Run(() => InitializeModel(modelPath));
         }
 
         #region Models
-        public async Task InitializeModel(string modelPath)
-        {
 
+        private async Task<bool> InitializeModel(string modelPath)
+        {
             using (Benchmark("ModelInitialization"))
             {
                 try
                 {
-                    await _modelManager.LoadModelAsync(modelPath, IMAGE_SIZE);
-
-                    if (_modelManager.isModelLoaded)
-                    {
-                        StartAILoop(_modelManager.onnxModel);
-                    }
-                    else
-                    {
-                        throw new InvalidOperationException("Model failed to load properly");
-                    }
-
+                    return await LoadModelAsync(modelPath, useGpu: true);
                 }
                 catch (Exception ex)
                 {
@@ -241,954 +244,1379 @@ namespace Aimmy2.AILogic
 
                     try
                     {
-                        await _modelManager.LoadModelAsync(modelPath, IMAGE_SIZE, failure: true);
-                        if (_modelManager.isModelLoaded)
-                        {
-                            StartAILoop(_modelManager.onnxModel);
-                        }
-                        else
-                        {
-                            throw new InvalidOperationException("Model failed to load properly");
-                        }
+                        return await LoadModelAsync(modelPath, useGpu: false);
                     }
                     catch (Exception e)
                     {
-                        Log(LogLevel.Error, $"Error starting the model via CPU: {e.Message}, you won't be able to use aim assist at all.", true);
+                        Log(LogLevel.Error, $"Error starting the model via CPU: {e.Message}, you won't be able to aim assist at all.", true);
+                        return false;
                     }
-                }
-                finally
-                {
-                    FileManager.CurrentlyLoadingModel = false;
                 }
             }
         }
-        // this is a complete mess by the way, needs to be cleaned up at some point
-        // but it works so idc.
-        private void InitializeIOBinding(int imageSize)
+
+        private Task<bool> LoadModelAsync(string modelPath, bool useGpu)
         {
-            if (_ioBindingInitialized &&
-                _reusableTensor != null &&
-                _reusableTensor.Dimensions[2] == imageSize)
+            try
             {
-                return;
+                OnnxModelLoadResult loadedModel = OnnxModelSessionFactory.Load(modelPath, useGpu, IMAGE_SIZE);
+                _onnxModel = loadedModel.Session;
+                _sourceInputs = loadedModel.SourceInputs;
+                _usingGpu = useGpu;
+                _outputNames = loadedModel.OutputNames;
+
+                // Validate the onnx model output shape (ensure model is OnnxV8)
+                if (!ValidateOnnxShape(loadedModel.SourceInputs))
+                {
+                    DisposeLoadedModel();
+                    return Task.FromResult(false);
+                }
+                EnsureInferenceBuffers(_onnxModel);
+            }
+            catch
+            {
+                DisposeLoadedModel();
+                throw;
             }
 
-            lock (_ioBindingLock)
+            // This method runs on the model-loading worker, before the live loop owns these resources.
+            try
             {
-                if (_ioBindingInitialized &&
-                _reusableTensor != null &&
-                _reusableTensor.Dimensions[2] == imageSize)
+                using (Benchmark("ModelWarmup"))
                 {
-                    return;
-                } // double chekc
-
-                if (_modelManager.onnxModel == null)
-                {
-                    return;
-                }
-
-                if (Dictionary.dropdownState["Execution Provider"] == "CPU")
-                {
-                    _ioBindingInitialized = false;
-                    return; // Skip IO Binding for CPU execution
-                }
-                try
-                {
-                    _ioBinding?.Dispose();
-                    _inputOrtValue?.Dispose();
-                    _outputOrtValue?.Dispose();
-                }
-                catch { }
-
-                _ioBinding = null;
-                _inputOrtValue = null;
-                _outputOrtValue = null;
-                _ioBindingInitialized = false;
-
-                try
-                {
-                    var inputMeta = _modelManager.onnxModel.InputMetadata;
-                    var outputMeta = _modelManager.onnxModel.OutputMetadata;
-
-                    if (inputMeta != null &&
-                        inputMeta.TryGetValue(_modelManager.inputName ?? inputMeta.Keys.First(), out var inMeta))
+                    for (int i = 0; i < 2; i++)
                     {
-                        _modelInputElementType = inMeta.ElementDataType;
+                        if (_fixedModelBuffers != null)
+                            _fixedModelBuffers.Run(_onnxModel, _modeloptions!);
+                        else
+                        {
+                            using var outputs = _onnxModel.Run(_reusableInputs, _outputNames, _modeloptions);
+                        }
                     }
-
-
-                    if (_modelManager.outputNames?.Count > 0 &&
-                       outputMeta != null &&
-                       outputMeta.TryGetValue(_modelManager.outputNames[0], out var outMeta))
-                    {
-                        _modelOutputElementType = outMeta.ElementDataType;
-                    }
-
-                    //Log(LogLevel.Info, $"Model Input element type: {_modelInputElementType}; Output element type: {_modelOutputElementType}");
-
-                    _ioBinding = _modelManager.onnxModel.CreateIoBinding();
-                    var memoryInfo = OrtMemoryInfo.DefaultInstance; // let ort handle that or whatever
-
-
-                    // INPUT
-                    var inputShape = new long[] { 1, 3, imageSize, imageSize };
-                    int inputLen = (int)(inputShape.Aggregate(1L, (a, b) => a * b));
-
-                    if (_reusableInputArray == null || _reusableInputArray.Length != inputLen)
-                    {
-                        _reusableInputArray = new float[inputLen]; // still used for preprocessing
-                        _reusableTensor = null;
-                        _reusableInputs = null;
-                    }
-
-                    switch (_modelInputElementType)
-                    {
-                        // should mainly be f16
-                        case TensorElementType.Float:
-                            _inputOrtValue = OrtValue.CreateTensorValueFromMemory<float>(
-                                memoryInfo, _reusableInputArray, inputShape);
-                            _ioBinding.BindInput(_modelManager.inputName ?? "images", _inputOrtValue);
-                           // Log(LogLevel.Info, "IOBinding: bound float input");
-                            break;
-
-                        case TensorElementType.Float16:
-                            _inputU16Buffer ??= new ushort[inputLen];
-                            if (_inputU16Buffer.Length != inputLen)
-                                _inputU16Buffer = new ushort[inputLen];
-
-                            _inputOrtValue = OrtValue.CreateTensorValueFromMemory<ushort>(
-                                memoryInfo, _inputU16Buffer, inputShape);
-                            _ioBinding.BindInput(_modelManager.inputName ?? "images", _inputOrtValue);
-                          //  Log(LogLevel.Info, "IOBinding: bound float16 input (ushort buffer)");
-                            break;
-
-                        default:
-                            // iobindinginit would be false but we will handle that in the inference step
-                            throw new NotSupportedException(
-                                $"Unsupported model input element type: {_modelInputElementType}"); // yikes
-                    }
-
-                    // OUTPUT
-                    if (_modelManager.outputNames == null || _modelManager.outputNames.Count == 0)
-                        throw new InvalidOperationException("Model output names are not defined.");
-
-                    var outputShape = new long[] { 1, _modelManager.NUM_CLASSES + 4, _modelManager.NUM_DETECTIONS };
-                    int outputLen = (int)outputShape.Aggregate(1L, (a, b) => a * b);
-                    switch (_modelOutputElementType)
-                    {
-                        case TensorElementType.Float:
-                            _outputFloatBuffer ??= new float[outputLen];
-                            if (_outputFloatBuffer.Length != outputLen)
-                                _outputFloatBuffer = new float[outputLen];
-
-                            _outputOrtValue = OrtValue.CreateTensorValueFromMemory<float>(
-                                memoryInfo, _outputFloatBuffer, outputShape);
-                            _ioBinding.BindOutput(_modelManager.outputNames[0], _outputOrtValue);
-                         //   Log(LogLevel.Info, "IOBinding: bound float output");
-                            break;
-
-                        case TensorElementType.Float16:
-                            _outputU16Buffer ??= new ushort[outputLen];
-                            if (_outputU16Buffer.Length != outputLen)
-                                _outputU16Buffer = new ushort[outputLen];
-
-                            _outputOrtValue = OrtValue.CreateTensorValueFromMemory<ushort>(
-                                memoryInfo, _outputU16Buffer, outputShape);
-                            _ioBinding.BindOutput(_modelManager.outputNames[0], _outputOrtValue);
-                      //      Log(LogLevel.Info, "IOBinding: bound float16 output (ushort buffer)");
-                            break;
-
-                        default:
-                            throw new NotSupportedException(
-                                $"Unsupported model output element type: {_modelOutputElementType}");
-                    }
-
-                    _ioBindingInitialized = true;
-                    Log(LogLevel.Info, "IO Binding initialized successfully");
-                }
-                catch (Exception ex)
-                {
-                    // cleanup on failure, keep _ioBindingInitialized false
-                    try { _ioBinding?.Dispose(); } catch { }
-                    try { _inputOrtValue?.Dispose(); } catch { }
-                    try { _outputOrtValue?.Dispose(); } catch { }
-
-                    _ioBinding = null;
-                    _inputOrtValue = null;
-                    _outputOrtValue = null;
-                    _ioBindingInitialized = false;
-
-                    Log(LogLevel.Error, $"Failed to initialize IO Binding: {ex.Message}");
                 }
             }
+            catch (Exception ex)
+            {
+                Log(LogLevel.Warning, $"Model warmup failed: {ex.Message}");
+            }
+
+            try
+            {
+                using (Benchmark("CapturePreparation"))
+                {
+                    _captureManager.PrepareDirectX(IMAGE_SIZE);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log(LogLevel.Warning, $"DirectX preparation deferred to first capture: {ex.Message}");
+            }
+
+            if (_disposed) return Task.FromResult(false);
+            _isAiLoopRunning = true;
+            _aiLoopCancellation?.Dispose();
+            _aiLoopCancellation = new CancellationTokenSource();
+            CancellationToken loopCancellation = _aiLoopCancellation.Token;
+            _aiLoopTask = Task.Factory.StartNew(
+                () => AiLoopAsync(loopCancellation),
+                loopCancellation,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default).Unwrap();
+            return Task.FromResult(true);
         }
-        private void StartAILoop(InferenceSession? onnxModel)
+
+        private void DisposeLoadedModel()
         {
-            if (onnxModel?.OutputMetadata != null && onnxModel.OutputMetadata.Count > 0)
-            {
-                Log(LogLevel.Info, "Starting AI Loop", false);
-
-                // Ensure we stop any existing loop before starting a new one
-                _cts?.Cancel();
-                try { _aiLoopTask?.Wait(500); } catch { }
-
-                _isAiLoopRunning = true;
-                _cts = new CancellationTokenSource();
-                _aiLoopTask = Task.Run(() => AiLoop(_cts.Token), _cts.Token);
-                Log(LogLevel.Info, "AI loop started");
-            }
-            else
-            {
-                Log(LogLevel.Error, "Model not loaded - skipping AI loop start");
-            }
-
+            ReleaseInferenceBuffers();
+            _onnxModel?.Dispose();
+            _onnxModel = null;
+            _outputNames = null;
         }
-        public Dictionary<int, string>? GetModelClasses()
+
+        private bool ValidateOnnxShape(IReadOnlyDictionary<string, NodeMetadata> inputMetadata)
         {
-            if (_modelManager.modelClasses != null)
+            if (_onnxModel != null)
             {
-                return _modelManager.modelClasses;
+                var outputMetadata = _onnxModel.OutputMetadata;
+
+                Log(LogLevel.Info, "=== Model Metadata ===");
+                Log(LogLevel.Info, "Input Metadata:");
+
+                bool isDynamic = false;
+                int fixedInputSize = 0;
+
+                foreach (var kvp in inputMetadata)
+                {
+                    string dimensionsStr = string.Join("x", kvp.Value.Dimensions);
+                    Log(LogLevel.Info, $"  Name: {kvp.Key}, Dimensions: {dimensionsStr}");
+
+                    // Check if model is dynamic (dimensions are -1)
+                    if (kvp.Value.Dimensions.Any(d => d == -1))
+                    {
+                        isDynamic = true;
+                    }
+                    else if (kvp.Value.Dimensions.Length == 4)
+                    {
+                        // For fixed models, check if it's the expected format (1x3xHxW)
+                        fixedInputSize = kvp.Value.Dimensions[2]; // Height should equal Width for square models
+                    }
+                }
+
+                Log(LogLevel.Info, "Output Metadata:");
+                foreach (var kvp in outputMetadata)
+                {
+                    string dimensionsStr = string.Join("x", kvp.Value.Dimensions);
+                    Log(LogLevel.Info, $"  Name: {kvp.Key}, Dimensions: {dimensionsStr}");
+                }
+
+                IsDynamicModel = isDynamic;
+                CurrentModelIsDynamic = isDynamic;
+
+                if (IsDynamicModel)
+                {
+                    // For dynamic models, calculate NUM_DETECTIONS based on selected image size
+                    NUM_DETECTIONS = CalculateNumDetections(IMAGE_SIZE);
+                    LoadClasses();
+                    ImageSizeUpdated?.Invoke(IMAGE_SIZE);
+                    Log(LogLevel.Info, $"Loaded dynamic model - using selected image size {IMAGE_SIZE}x{IMAGE_SIZE} with {NUM_DETECTIONS} detections", true, 3000);
+                }
+                else
+                {
+                    // For fixed models, auto-adjust image size if needed
+                    ModelFixedSize = fixedInputSize;
+
+                    // List of supported sizes
+                    var supportedSizes = new[] { "640", "512", "416", "320", "256", "160" };
+                    var fixedSizeStr = fixedInputSize.ToString();
+
+                    if (!supportedSizes.Contains(fixedSizeStr))
+                    {
+                        Log(LogLevel.Error,
+                            $"Model requires unsupported size {fixedInputSize}x{fixedInputSize}. Supported sizes are: {string.Join(", ", supportedSizes)}",
+                            true, 10000);
+                        return false;
+                    }
+
+                    // Always calculate NUM_DETECTIONS based on the model's fixed size
+                    NUM_DETECTIONS = CalculateNumDetections(fixedInputSize);
+                    _currentImageSize = fixedInputSize;
+
+                    if (fixedInputSize != AimSettings.ImageSize)
+                    {
+                        // Auto-adjust the image size to match the model
+                        Log(LogLevel.Warning,
+                            $"Fixed-size model expects {fixedInputSize}x{fixedInputSize}. Automatically adjusting Image Size setting.",
+                            true, 3000);
+
+                        AimSettings.ImageSize = fixedInputSize;
+
+                        // Update the UI dropdown if it exists
+                        Application.Current?.Dispatcher.BeginInvoke(() =>
+                        {
+                            try
+                            {
+                                // Find the MainWindow and update the dropdown
+                                var mainWindow = Application.Current.Windows.OfType<MainWindow>().FirstOrDefault();
+                                if (mainWindow?.SettingsMenuControlInstance != null)
+                                {
+                                    mainWindow.SettingsMenuControlInstance.UpdateImageSizeDropdown(fixedSizeStr);
+                                }
+                            }
+                            catch { }
+                        });
+                    }
+
+                    ImageSizeUpdated?.Invoke(fixedInputSize);
+                    LoadClasses();
+
+                    // For static models, validate the expected shape
+                    var expectedShape = new int[] { 1, 4 + NUM_CLASSES, NUM_DETECTIONS };
+                    if (!outputMetadata.Values.All(metadata => metadata.Dimensions.SequenceEqual(expectedShape)))
+                    {
+                        Log(LogLevel.Error,
+                            $"Output shape does not match the expected shape of {string.Join("x", expectedShape)}.\nThis model will not work with Aimmy, please use an YOLOv8 model converted to ONNXv8.",
+                            true, 10000);
+                        return false;
+                    }
+
+                    Log(LogLevel.Info, $"Loaded fixed-size model: {fixedInputSize}x{fixedInputSize}", true, 2000);
+                }
+
+                // Notify UI about dynamic model status
+                DynamicModelStatusChanged?.Invoke(IsDynamicModel);
+
+                return true;
             }
 
-            return null;
+            return false;
         }
+
+        private void LoadClasses()
+        {
+            if (_onnxModel == null) return;
+            _modelClasses.Clear();
+
+            try
+            {
+                var metadata = _onnxModel.ModelMetadata;
+
+                if (metadata != null &&
+                    metadata.CustomMetadataMap.TryGetValue("names", out string? value) &&
+                    !string.IsNullOrEmpty(value))
+                {
+                    JObject data = JObject.Parse(value);
+                    if (data != null && data.Type == JTokenType.Object)
+                    {
+                        //int maxClassId = -1;
+                        foreach (var item in data)
+                        {
+                            if (int.TryParse(item.Key, out int classId) && item.Value.Type == JTokenType.String)
+                            {
+                                _modelClasses[classId] = item.Value.ToString();
+                            }
+                        }
+                        NUM_CLASSES = _modelClasses.Count > 0 ? _modelClasses.Keys.Max() + 1 : 1;
+                        Log(LogLevel.Info, $"Loaded {_modelClasses.Count} class(es) from model metadata: {data.ToString(Newtonsoft.Json.Formatting.None)}", false);
+                    }
+                    else
+                    {
+                        Log(LogLevel.Error, "Model metadata 'names' field is not a valid JSON object.", true);
+                    }
+                }
+                else
+                {
+                    Log(LogLevel.Error, "Model metadata does not contain 'names' field for classes.", true);
+                }
+                ClassesUpdated?.Invoke(new Dictionary<int, string>(_modelClasses));
+            }
+            catch (Exception ex)
+            {
+                Log(LogLevel.Error, $"Error loading classes: {ex.Message}", true);
+            }
+        }
+
         #endregion Models
 
         #region AI
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static bool ShouldPredict() =>
-            Dictionary.toggleState["Show Detected Player"] ||
-            Dictionary.toggleState["Constant AI Tracking"] ||
-            InputBindingManager.IsHoldingBinding("Aim Keybind") ||
-            InputBindingManager.IsHoldingBinding("Second Aim Keybind");
+            AimProcessingDecisions.ShouldRunPrediction(
+                AimSettings.ShowDetectedPlayer,
+                AimSettings.ConstantAiTracking,
+                InputBindingManager.IsHoldingBinding("Aim Keybind"),
+                InputBindingManager.IsHoldingBinding("Second Aim Keybind"));
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static bool ShouldProcess() =>
-            Dictionary.toggleState["Aim Assist"] ||
-            Dictionary.toggleState["Show Detected Player"] ||
-            Dictionary.toggleState["Auto Trigger"];
+            AimProcessingDecisions.ShouldProcessFrame(
+                AimSettings.AimAssist,
+                AimSettings.ShowDetectedPlayer,
+                AimSettings.AutoTrigger);
 
-        private async Task AiLoop(CancellationToken ct)
+        private async Task AiLoopAsync(CancellationToken cancellationToken)
         {
-            Stopwatch stopwatch = new();
-            DetectedPlayerWindow? DetectedPlayerOverlay = Dictionary.DetectedPlayerOverlay;
-
-            while (!ct.IsCancellationRequested && _isAiLoopRunning)
+            try
             {
-                // Check for pending size changes at the start of each iteration
-                lock (_sizeLock)
+                Thread.CurrentThread.Priority = ThreadPriority.AboveNormal;
+            }
+            catch
+            {
+            }
+
+            Stopwatch stopwatch = new();
+
+            try
+            {
+                while (_isAiLoopRunning && !cancellationToken.IsCancellationRequested)
                 {
-                    if (_sizeChangePending)
+                    bool sizeChangePending;
+                    lock (_sizeLock)
                     {
-                        // Skip this iteration to allow clean shutdown
+                        sizeChangePending = _sizeChangePending;
+                    }
+
+                    if (_benchmarkMode)
+                    {
+                        _observing = false;
+                        _trigger.Release();
+                        HideDetection();
+                        await Task.Delay(10, cancellationToken);
                         continue;
                     }
-                }
 
-                stopwatch.Restart();
+                    stopwatch.Restart();
+                    long activeStart = 0;
 
-                _captureManager.HandlePendingDisplayChanges();
-
-                using (Benchmark("AILoopIteration"))
-                {
-                    _overlayManager.UpdateFOV();
-
-                    if (ShouldProcess())
+                    try
                     {
-                        if (ShouldPredict())
+                        if (sizeChangePending)
                         {
-                            Prediction? closestPrediction;
-
-                            using (Benchmark("GetClosestPrediction"))
-                            {
-                                closestPrediction = GetClosestPrediction();
-                            }
-
-                            if (closestPrediction == null)
-                            {
-                                _overlayManager.DisableOverlay(DetectedPlayerOverlay!);
-                                continue;
-                            }
-
-                            using (Benchmark("AutoTrigger"))
-                            {
-                                await AutoTrigger();
-                            }
-
-                            using (Benchmark("CalculateCoordinates"))
-                            {
-                                CalculateCoordinates(DetectedPlayerOverlay, closestPrediction, _scaleX, _scaleY);
-                            }
-
-                            using (Benchmark("HandleAim"))
-                            {
-                                HandleAim(closestPrediction);
-                            }
-
-                            totalTime += stopwatch.ElapsedMilliseconds;
-                            iterationCount++;
+                            _trigger.Release();
+                            HideDetection();
+                            await Task.Delay(1, cancellationToken);
+                            continue;
                         }
-                        else
+
+                        bool active = AimSettings.ConstantAiTracking ||
+                            InputBindingManager.IsHoldingBinding("Aim Keybind") ||
+                            InputBindingManager.IsHoldingBinding("Second Aim Keybind");
+                        int release = InputBindingManager.AimReleaseVersion;
+                        bool observing = ShouldProcess() && ShouldPredict();
+                        if (active != _trackingActive || release != _releaseVersion || observing != _observing)
                         {
-                            // Processing so we are at the ready but not holding right/click.
-                            await Task.Delay(1, ct);
+                            _trigger.Release();
+                            _stickyAimSelector.Reset();
+                            ResetMotion();
+                            if (!active || !observing || release != _releaseVersion)
+                                HideDetection();
+                        }
+                        _observing = observing;
+                        _trackingActive = active;
+                        _releaseVersion = release;
+
+                        using (Benchmark("AILoopIteration"))
+                        {
+                            if (observing)
+                            {
+                                activeStart = Stopwatch.GetTimestamp();
+                                Prediction? closestPrediction;
+                                Prediction? displayDetection;
+                                PointF? measured;
+                                PointF observed;
+                                using (Benchmark("CaptureToSelection"))
+                                {
+                                    // The performance helper can own the gate for an entire benchmark.
+                                    // Release input before yielding a live frame to it.
+                                    if (!_inferenceGate.Wait(0))
+                                    {
+                                        _trigger.Release();
+                                        HideDetection();
+                                        continue;
+                                    }
+                                    try
+                                    {
+                                        if (_benchmarkMode || _suppressOutputActions)
+                                        {
+                                            _trigger.Release();
+                                            continue;
+                                        }
+                                        closestPrediction = DetectAndSelect(out displayDetection, out measured, out observed);
+                                        if (!_lastPredictionRanInference && _stickyAimSelector.HasLock &&
+                                            _stickyAimSelector.ExpireLock(Stopwatch.GetTimestamp(), AimSettings.StickyAimGraceMs))
+                                            ResetMotion();
+                                        if (_lastPredictionRanInference) _liveInferences++;
+                                    }
+                                    finally
+                                    {
+                                        _inferenceGate.Release();
+                                    }
+                                }
+
+                                if (_suppressOutputActions || release != InputBindingManager.AimReleaseVersion)
+                                {
+                                    _trigger.Release();
+                                    HideDetection();
+                                    continue;
+                                }
+
+                                if (measured is PointF aim)
+                                {
+                                    using (Benchmark("HandleAim"))
+                                    {
+                                        HandleAim(aim, observed);
+                                    }
+                                }
+
+                                using (Benchmark("AutoTrigger"))
+                                {
+                                    UpdateTrigger(closestPrediction, cancellationToken);
+                                }
+                                if (displayDetection != null)
+                                    UpdateDetectionOverlay(displayDetection, cancellationToken);
+                                else if (_visibleOverlay != null)
+                                {
+                                    // A capture without a new frame is different from an inference miss.
+                                    _displayMissPending |= _lastPredictionRanInference;
+                                    if (Stopwatch.GetElapsedTime(_lastDisplayTimestamp).TotalMilliseconds >= DetectionHideDebounceMilliseconds &&
+                                        (_displayMissPending || Stopwatch.GetElapsedTime(_captureManager.LastObservationTimestamp).TotalMilliseconds > 150))
+                                        HideDetection();
+                                }
+
+                                if (closestPrediction == null)
+                                {
+                                    if (_lastPredictionRanInference && AimSettings.StickyAim && _stickyAimSelector.HasLock)
+                                        MouseManager.PauseMovement(_captureManager.LastObservationTimestamp);
+                                    continue;
+                                }
+
+                                AIConf = closestPrediction.Confidence;
+                                _liveSelections++;
+                            }
+                            else
+                            {
+                                _trigger.Release();
+                                HideDetection();
+                                await Task.Delay(1, cancellationToken);
+                            }
                         }
                     }
-                    else
+                    finally
                     {
-                        // No work to do—sleep briefly to free up CPU
-                        await Task.Delay(1, ct);
+                        stopwatch.Stop();
+                        await ApplyFpsLimitAsync(stopwatch, cancellationToken);
+                        if (activeStart != 0) _liveSeconds += Stopwatch.GetElapsedTime(activeStart).TotalSeconds;
                     }
                 }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+            }
+            catch (Exception ex)
+            {
+                _trigger.Release();
+                Log(LogLevel.Error, $"AI loop stopped: {ex.Message}", true, 5000);
+            }
+            finally
+            {
+                _trigger.Release();
+                HideDetection();
+            }
+        }
 
-                stopwatch.Stop();
+        private static async Task ApplyFpsLimitAsync(Stopwatch iterationStopwatch, CancellationToken cancellationToken)
+        {
+            int fpsLimit = AimSettings.AiFpsLimit;
+            if (fpsLimit <= 0)
+                return;
+
+            double targetMilliseconds = 1000.0 / fpsLimit;
+            double remainingMilliseconds = targetMilliseconds - iterationStopwatch.Elapsed.TotalMilliseconds;
+            if (remainingMilliseconds > 1)
+            {
+                await Task.Delay((int)Math.Floor(remainingMilliseconds), cancellationToken);
             }
         }
 
         #region AI Loop Functions
 
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private async Task AutoTrigger()
+        private void UpdateTrigger(Prediction? selected, CancellationToken token)
         {
-            // if auto trigger is disabled,
-            // or if the aim keybinds are not held,
-            // or if constant AI tracking is enabled,
-            // we check for spray release and return
-            if (!Dictionary.toggleState["Auto Trigger"] ||
-                !(InputBindingManager.IsHoldingBinding("Aim Keybind") && !InputBindingManager.IsHoldingBinding("Second Aim Keybind")) ||
-                Dictionary.toggleState["Constant AI Tracking"]) // this logic is a bit weird, but it works.
-                                                                // but it might need to be revised
+            bool enabled = !_suppressOutputActions && _releaseVersion == InputBindingManager.AimReleaseVersion &&
+                AimProcessingDecisions.ShouldAttemptAutoTrigger(AimSettings.AutoTrigger,
+                    InputBindingManager.IsHoldingBinding("Aim Keybind"),
+                    InputBindingManager.IsHoldingBinding("Second Aim Keybind"), AimSettings.ConstantAiTracking);
+            if (!enabled)
             {
-                CheckSprayRelease();
+                _trigger.Release();
                 return;
             }
-
-            if (Dictionary.toggleState["Spray Mode"])
+            bool eligible = selected != null;
+            if (eligible && AimSettings.CursorCheck)
             {
-                await MouseManager.DoTriggerClick(LastDetectionBox);
-                return;
+                eligible = WinAPICaller.TryGetCursorPosition(DisplayManager.CurrentDisplay?.Bounds ?? Rect.Empty, out var cursor) &&
+                    selected!.ScreenBounds.Contains(cursor.X, cursor.Y);
             }
 
-
-            if (Dictionary.toggleState["Cursor Check"])
-            {
-                var mousePos = WinAPICaller.GetCursorPosition();
-
-                if (!DisplayManager.IsPointInCurrentDisplay(new System.Windows.Point(mousePos.X, mousePos.Y)))
-                {
-                    return;
-                }
-
-                if (LastDetectionBox.Contains(mousePos.X, mousePos.Y))
-                {
-                    await MouseManager.DoTriggerClick(LastDetectionBox);
-                }
-            }
-            else
-            {
-                await MouseManager.DoTriggerClick();
-            }
-
-            if (!Dictionary.toggleState["Aim Assist"] || !Dictionary.toggleState["Show Detected Player"]) return;
-
-        }
-        private void CheckSprayRelease()
-        {
-            if (!Dictionary.toggleState["Spray Mode"]) return;
-
-            // if auto trigger is disabled, we reset the spray state
-            // if the aim keybinds are not held, we reset the spray state
-            bool shouldSpray = Dictionary.toggleState["Auto Trigger"] &&
-                (InputBindingManager.IsHoldingBinding("Aim Keybind") && InputBindingManager.IsHoldingBinding("Second Aim Keybind")); //||
-                                                                                                                                     //Dictionary.toggleState["Constant AI Tracking"];
-
-            // spray mode might need to be revised.
-            if (!shouldSpray)
-            {
-                MouseManager.ResetSprayState();
-            }
+            _trigger.Update(eligible, AimSettings.SprayMode,
+                eligible ? AimSettings.AutoTriggerDelayMilliseconds : 0, token);
         }
 
-        private void CalculateCoordinates(DetectedPlayerWindow DetectedPlayerOverlay, Prediction closestPrediction, float scaleX, float scaleY)
-        {
-            AIConf = closestPrediction.Confidence;
+        private int _overlayUpdateInFlight;
+        private int _overlayGeneration;
 
-            if (Dictionary.toggleState["Show Detected Player"] && Dictionary.DetectedPlayerOverlay != null)
+        private void HideDetection()
+        {
+            Interlocked.Increment(ref _overlayGeneration);
+            _displayMissPending = false;
+            var overlay = _visibleOverlay;
+            if (overlay == null) return;
+            _visibleOverlay = null;
+            overlay.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Send, () =>
+            {
+                overlay.DetectedPlayerFocus.Opacity = 0;
+                overlay.DetectedPlayerConfidence.Opacity = 0;
+                overlay.DetectedTracers.Opacity = 0;
+            });
+        }
+
+        private void UpdateOverlay(DetectedPlayerWindow overlay, Prediction closestPrediction, CancellationToken cancellationToken)
+        {
+            int expectedGeneration = Volatile.Read(ref _overlayGeneration);
+            if (Interlocked.CompareExchange(ref _overlayUpdateInFlight, 1, 0) != 0) return;
+            var bounds = closestPrediction.ScreenBounds;
+            var className = closestPrediction.ClassName;
+            float confidence = closestPrediction.Confidence;
+            overlay.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Render, () =>
+            {
+                try
+                {
+                    if (Volatile.Read(ref _overlayGeneration) != expectedGeneration || cancellationToken.IsCancellationRequested)
+                        return;
+                    var dpi = System.Windows.Media.VisualTreeHelper.GetDpi(overlay);
+
+                    var width = bounds.Width / dpi.DpiScaleX;
+                    var height = bounds.Height / dpi.DpiScaleY;
+                    var centerX = (bounds.X - DisplayManager.ScreenLeft) / dpi.DpiScaleX + width / 2;
+                    var centerY = (bounds.Y - DisplayManager.ScreenTop) / dpi.DpiScaleY;
+
+                    bool showConfidence = AimSettings.ShowAiConfidence;
+                    overlay.DetectedPlayerConfidence.Opacity = showConfidence ? 1 : 0;
+                    if (showConfidence)
+                    {
+                        overlay.DetectedPlayerConfidence.Content = $"{className}: {Math.Round(confidence * 100, 2)}%";
+
+                        var labelEstimatedHalfWidth = overlay.DetectedPlayerConfidence.ActualWidth / 2.0;
+                        overlay.DetectedPlayerConfidence.Margin = new Thickness(
+                            centerX - labelEstimatedHalfWidth,
+                            centerY - overlay.DetectedPlayerConfidence.ActualHeight - 2, 0, 0);
+                    }
+                    var showTracers = AimSettings.ShowTracers;
+                    overlay.DetectedTracers.Opacity = showTracers ? 1 : 0;
+                    if (showTracers)
+                    {
+                        var tracerPosition = AimSettings.TracerPosition;
+                        overlay.DetectedTracers.X1 = DisplayManager.ScreenWidth / (2.0 * dpi.DpiScaleX);
+                        overlay.DetectedTracers.Y1 = tracerPosition switch
+                        {
+                            "Top" => 0,
+                            "Middle" => DisplayManager.ScreenHeight / (2.0 * dpi.DpiScaleY),
+                            _ => DisplayManager.ScreenHeight / dpi.DpiScaleY
+                        };
+
+                        var boxTop = centerY;
+                        var boxBottom = centerY + height;
+                        var boxHorizontalCenter = centerX;
+                        var boxVerticalCenter = centerY + (height / 2.0);
+                        var boxLeft = centerX - (width / 2.0);
+                        var boxRight = centerX + (width / 2.0);
+
+                        switch (tracerPosition)
+                        {
+                            case "Top":
+                                overlay.DetectedTracers.X2 = boxHorizontalCenter;
+                                overlay.DetectedTracers.Y2 = boxTop;
+                                break;
+
+                            case "Bottom":
+                                overlay.DetectedTracers.X2 = boxHorizontalCenter;
+                                overlay.DetectedTracers.Y2 = boxBottom;
+                                break;
+
+                            case "Middle":
+                                var screenHorizontalCenter = DisplayManager.ScreenWidth / (2.0 * dpi.DpiScaleX);
+                                if (boxHorizontalCenter < screenHorizontalCenter)
+                                {
+                                    // if the box is on the left half of the screen, aim for the right-middle of the box
+                                    overlay.DetectedTracers.X2 = boxRight;
+                                    overlay.DetectedTracers.Y2 = boxVerticalCenter;
+                                }
+                                else
+                                {
+                                    // if the box is on the right half, aim for the left-middle
+                                    overlay.DetectedTracers.X2 = boxLeft;
+                                    overlay.DetectedTracers.Y2 = boxVerticalCenter;
+                                }
+                                break;
+
+                            default:
+                                // default to the bottom-center if the setting is unrecognized
+                                overlay.DetectedTracers.X2 = boxHorizontalCenter;
+                                overlay.DetectedTracers.Y2 = boxBottom;
+                                break;
+                        }
+                    }
+
+                    overlay.Opacity = AimSettings.OverlayOpacity;
+
+                    overlay.DetectedPlayerFocus.Opacity = 1;
+                    overlay.DetectedPlayerFocus.Margin = new Thickness(
+                        centerX - (width / 2.0), centerY, 0, 0);
+                    overlay.DetectedPlayerFocus.Width = width;
+                    overlay.DetectedPlayerFocus.Height = height;
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _overlayUpdateInFlight, 0);
+                }
+            });
+        }
+
+        private void UpdateDetectionOverlay(Prediction closestPrediction, CancellationToken cancellationToken)
+        {
+            var overlay = AimSettings.ShowDetectedPlayer ? Dictionary.DetectedPlayerOverlay : null;
+            if (overlay != _visibleOverlay) HideDetection();
+            if (overlay != null)
             {
                 using (Benchmark("UpdateOverlay"))
                 {
-                    _overlayManager.UpdateOverlay(closestPrediction, LastDetectionBox, AIConf);
+                    UpdateOverlay(overlay, closestPrediction, cancellationToken);
+                    _visibleOverlay = overlay;
+                    _lastDisplayTimestamp = Stopwatch.GetTimestamp();
+                    _displayMissPending = false;
                 }
-                if (!Dictionary.toggleState["Aim Assist"]) return;
-            }
-
-            double YOffset = Dictionary.sliderSettings["Y Offset (Up/Down)"];
-            double XOffset = Dictionary.sliderSettings["X Offset (Left/Right)"];
-
-            double YOffsetPercentage = Dictionary.sliderSettings["Y Offset (%)"];
-            double XOffsetPercentage = Dictionary.sliderSettings["X Offset (%)"];
-
-            var rect = closestPrediction.Rectangle;
-
-            if (Dictionary.toggleState["X Axis Percentage Adjustment"])
-            {
-                detectedX = (int)((rect.X + (rect.Width * (XOffsetPercentage / 100))) * scaleX);
-            }
-            else
-            {
-                detectedX = (int)((rect.X + rect.Width / 2) * scaleX + XOffset);
-            }
-
-            if (Dictionary.toggleState["Y Axis Percentage Adjustment"])
-            {
-                detectedY = (int)((rect.Y + rect.Height - (rect.Height * (YOffsetPercentage / 100))) * scaleY + YOffset);
-            }
-            else
-            {
-                detectedY = CalculateDetectedY(scaleY, YOffset, closestPrediction);
             }
         }
 
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static int CalculateDetectedY(float scaleY, double YOffset, Prediction closestPrediction)
+        private void HandleAim(PointF measured, PointF observed)
         {
-            var rect = closestPrediction.Rectangle;
-            float yBase = rect.Y;
-            float yAdjustment = 0;
+            if (_suppressOutputActions || _releaseVersion != InputBindingManager.AimReleaseVersion)
+                return;
 
-            switch (Dictionary.dropdownState["Aiming Boundaries Alignment"])
+            if (AimSettings.AimAssist &&
+                (AimSettings.ConstantAiTracking ||
+                 AimSettings.AimAssist && InputBindingManager.IsHoldingBinding("Aim Keybind") ||
+                 AimSettings.AimAssist && InputBindingManager.IsHoldingBinding("Second Aim Keybind")))
             {
-                case "Center":
-                    yAdjustment = rect.Height / 2;
-                    break;
-
-                case "Top":
-                    // yBase is already at the top
-                    break;
-
-                case "Bottom":
-                    yAdjustment = rect.Height;
-                    break;
-            }
-
-            return (int)((yBase + yAdjustment) * scaleY + YOffset);
-        }
-
-        private void HandleAim(Prediction closestPrediction)
-        {
-            if (Dictionary.toggleState["Aim Assist"] &&
-                (Dictionary.toggleState["Constant AI Tracking"] ||
-                 Dictionary.toggleState["Aim Assist"] && InputBindingManager.IsHoldingBinding("Aim Keybind") ||
-                 Dictionary.toggleState["Aim Assist"] && InputBindingManager.IsHoldingBinding("Second Aim Keybind")))
-            {
-                if (Dictionary.toggleState["Predictions"])
+                long time = _captureManager.LastObservationTimestamp;
+                string method = AimSettings.Predictions ? AimSettings.PredictionMethod : "";
+                if (_motionMethod != method)
+                    ResetMotion();
+                _motionMethod = method;
+                var correction = measured;
+                if (method.Length != 0)
                 {
-                    HandlePredictions(kalmanPrediction, closestPrediction, detectedX, detectedY);
-                }
-                else
-                {
-                    MouseManager.MoveCrosshair(detectedX, detectedY);
-                }
-            }
-        }
-
-        private void HandlePredictions(KalmanPrediction kalmanPrediction, Prediction closestPrediction, int detectedX, int detectedY)
-        {
-            var predictionMethod = Dictionary.dropdownState["Prediction Method"];
-            switch (predictionMethod)
-            {
-                case "Kalman Filter":
-                    KalmanPrediction.Detection detection = new()
+                    using var predictionTiming = Benchmark(method);
+                    correction = method switch
                     {
-                        X = detectedX,
-                        Y = detectedY,
-                        Timestamp = DateTime.UtcNow
+                        "Kalman Filter" => kalmanPrediction.Update(measured, time, AimSettings.KalmanLeadTime),
+                        "Shall0e's Prediction" => shalloePrediction.Update(measured, time, AimSettings.ShalloeLeadMultiplier),
+                        "wisethef0x's EMA Prediction" => wtfpredictionManager.Update(measured, time, AimSettings.WiseTheFoxLeadTime),
+                        _ => measured
                     };
-
-                    kalmanPrediction.UpdateKalmanFilter(detection);
-                    var predictedPosition = kalmanPrediction.GetKalmanPosition();
-
-                    MouseManager.MoveCrosshair(predictedPosition.X, predictedPosition.Y);
-                    break;
-
-                case "Shall0e's Prediction":
-                    ShalloePredictionV2.xValues.Add(detectedX - PrevX);
-                    ShalloePredictionV2.yValues.Add(detectedY - PrevY);
-
-                    if (ShalloePredictionV2.xValues.Count > 5)
-                    {
-                        ShalloePredictionV2.xValues.RemoveAt(0);
-                        ShalloePredictionV2.yValues.RemoveAt(0);
-                    }
-
-                    MouseManager.MoveCrosshair(ShalloePredictionV2.GetSPX(), detectedY);
-
-                    PrevX = detectedX;
-                    PrevY = detectedY;
-                    break;
-
-                case "wisethef0x's EMA Prediction":
-                    WiseTheFoxPrediction.WTFDetection wtfdetection = new()
-                    {
-                        X = detectedX,
-                        Y = detectedY,
-                        Timestamp = DateTime.UtcNow
-                    };
-
-                    wtfpredictionManager.UpdateDetection(wtfdetection);
-                    var wtfpredictedPosition = wtfpredictionManager.GetEstimatedPosition();
-
-                    MouseManager.MoveCrosshair(wtfpredictedPosition.X, detectedY);
-                    break;
+                }
+                MouseManager.MoveCrosshair(correction.X, correction.Y, observed.X, observed.Y, time);
             }
         }
 
-        private Prediction? GetClosestPrediction(bool useMousePosition = true)
+        private Vector2 GetFrameAimPoint(RectangleF bounds) => AimCoordinates.AimPoint(bounds,
+            _percentX, _xPercent, _xOffset, _percentY, _yPercent, _yOffset, _alignment);
+
+        internal static float DecodeConfidence(bool sticky, bool hadLock, float minConfidence, float rescueRatio)
         {
-            //int adjustedTargetX, adjustedTargetY;
+            rescueRatio = Math.Clamp(rescueRatio, .25f, 1f);
+            return sticky && hadLock && rescueRatio < 1f ? minConfidence * rescueRatio : minConfidence;
+        }
 
-            if (Dictionary.dropdownState["Detection Area Type"] == "Closest to Mouse")
+        private Prediction? DetectAndSelect(out Prediction? displayDetection, out PointF? measured, out PointF observed, bool useMousePosition = true)
+        {
+            displayDetection = null;
+            measured = null;
+            observed = default;
+            if (_captureManager.HandlePendingDisplayChanges())
             {
-                var mousePos = WinAPICaller.GetCursorPosition();
-
-                // Check if mouse is on the current display
-                if (DisplayManager.IsPointInCurrentDisplay(new System.Windows.Point(mousePos.X, mousePos.Y)))
-                {
-                    // Mouse is on current display, use its position
-                    targetX = mousePos.X;
-                    targetY = mousePos.Y;
-                }
-                else
-                {
-                    // Mouse is on different display, use center of current display
-                    targetX = DisplayManager.ScreenLeft + (DisplayManager.ScreenWidth / 2);
-                    targetY = DisplayManager.ScreenTop + (DisplayManager.ScreenHeight / 2);
-                }
+                _stickyAimSelector.Reset();
+                ResetMotion();
             }
-            else
-            {
-                // Center of current display
-                targetX = DisplayManager.ScreenLeft + (DisplayManager.ScreenWidth / 2);
-                targetY = DisplayManager.ScreenTop + (DisplayManager.ScreenHeight / 2);
-            }
+            _lastPredictionRanInference = false;
+            var detectionBox = CreateDetectionBox(useMousePosition);
 
-            Rectangle detectionBox = new(targetX - IMAGE_SIZE / 2, targetY - IMAGE_SIZE / 2, IMAGE_SIZE, IMAGE_SIZE); // Detection box dynamic size
+            if (_onnxModel == null) return null;
+            EnsureInferenceBuffers(_onnxModel);
 
+            Bitmap? frame = null;
+            Rectangle capturedBox = detectionBox;
             using (Benchmark("ScreenGrab"))
-            using (var frame = _captureManager.ScreenGrab(detectionBox))
             {
-
-                if (frame == null) return null;
-
-                float[] inputArray;
-                using (Benchmark("BitmapToFloatArray"))
+                if (AimSettings.ScreenCaptureMethod == "DirectX" && !_benchmarkMode && !AimSettings.CollectDataWhilePlaying)
                 {
-                    int requiredLength = 3 * IMAGE_SIZE * IMAGE_SIZE;
+                    bool captured = _reusableHalfInput != null
+                        ? _captureManager.TryCaptureToTensor(detectionBox, _reusableHalfInput, IMAGE_SIZE, out capturedBox)
+                        : _captureManager.TryCaptureToTensor(detectionBox, _reusableFloatInput!, IMAGE_SIZE, out capturedBox);
+                    if (!captured) return null;
+                }
+                else
+                {
+                    frame = _captureManager.BorrowFrame(detectionBox, out capturedBox, allowStaleCache: _benchmarkMode);
+                    if (frame == null) return null;
+                }
+            }
+            detectionBox = capturedBox;
 
-                    if (_reusableInputArray == null || _reusableInputArray.Length != requiredLength)
-                    {
-                        _reusableInputArray = new float[requiredLength];
-                        _reusableTensor = null;
-                        _reusableInputs = null;
-                    }
-                    inputArray = _reusableInputArray;
+            IDisposableReadOnlyCollection<DisposableNamedOnnxValue>? results = null;
+            TensorBase? outputTensor = null;
 
-                    BitmapToFloatArrayInPlace(frame, inputArray, IMAGE_SIZE);
+            try
+            {
+                if (frame != null)
+                {
+                    using var timing = Benchmark(_reusableHalfInput != null ? "BitmapToHalfArray" : "BitmapToFloatArray");
+                    if (_reusableHalfInput != null) BitmapToHalfArrayInPlace(frame, _reusableHalfInput, IMAGE_SIZE);
+                    else BitmapToFloatArrayInPlace(frame, _reusableFloatInput!, IMAGE_SIZE);
                 }
 
-                if (_modelManager.onnxModel == null)
-                {
-                    return null; // Model not loaded, exit early
-                }
-
-                if (!_ioBindingInitialized ||
-                    _reusableTensor == null ||
-                    _reusableTensor.Dimensions[2] != IMAGE_SIZE)
-                {
-                    using (Benchmark("IOBindingInitialization"))
-                    {
-                        InitializeIOBinding(IMAGE_SIZE);
-                    }
-                }
-
-                Tensor<float>? outputTensor = null;
                 using (Benchmark("ModelInference"))
                 {
-                    try
+                    if (_fixedModelBuffers != null)
                     {
-                        if (_ioBindingInitialized && _inputOrtValue != null && _outputOrtValue != null)
-                        {
-                            // convert float into half precision bc of .net
-                            if (_modelInputElementType == TensorElementType.Float16)
-                            {
-                                int len = _reusableInputArray!.Length;
-                                var inputU16 = _inputU16Buffer!;
-                                for (int i = 0; i < len; i++)
-                                {
-                                    // clamp to reasonable range first (some models require [0,1])
-                                    float v = _reusableInputArray[i];
-                                    inputU16[i] = FloatToHalfBits(v);
-                                }
-                            }
-
-                            //run inference as per IO Binding
-                            _modelManager.onnxModel.RunWithBinding(_modelManager.modelOptions, _ioBinding);
-
-                            // im too lazy to turn this into a switch statement
-                            if (_modelOutputElementType == TensorElementType.Float)
-                            {
-                                // get model output
-                                outputTensor = new DenseTensor<float>(_outputFloatBuffer, new int[] { 1, _modelManager.NUM_CLASSES + 4, _modelManager.NUM_DETECTIONS });
-                            }
-                            else if (_modelOutputElementType == TensorElementType.Float16) // usually f16
-                            {
-                                // convert ushort half-bits -> float[] into a temp array
-                                var outU16 = _outputU16Buffer!;
-                                var outFloat = new float[outU16.Length];
-                                for (int i = 0; i < outU16.Length; i++)
-                                    outFloat[i] = HalfBitsToFloat(outU16[i]);
-
-                                outputTensor = new DenseTensor<float>(
-                                    outFloat,
-                                    new int[] { 1, _modelManager.NUM_CLASSES + 4, _modelManager.NUM_DETECTIONS }
-                                );
-                            }
-                            else
-                            { // yikes
-                                throw new NotSupportedException($"Unsupported model output element type: {_modelOutputElementType}");
-                            }
-                        }
-                        else
-                        {
-                            // run it without i/o binding
-                            if (_reusableTensor == null || _reusableTensor.Dimensions[2] != IMAGE_SIZE)
-                            {
-                                _reusableTensor = new DenseTensor<float>(_reusableInputArray, new int[] { 1, 3, IMAGE_SIZE, IMAGE_SIZE });
-
-                                if (_reusableInputs == null)
-                                    _reusableInputs = new List<NamedOnnxValue>(1);
-
-                                _reusableInputs.Clear();
-                                _reusableInputs.Add(NamedOnnxValue.CreateFromTensor(_modelManager.inputName ?? "images", _reusableTensor));
-                            }
-                            else
-                            {
-                                _reusableInputArray.AsSpan().CopyTo(_reusableTensor.Buffer.Span);
-                            }
-
-                            using var results = _modelManager.onnxModel.Run(_reusableInputs, _modelManager.outputNames, _modelManager.modelOptions);
-                            outputTensor = results[0].AsTensor<float>();
-                        }
+                        outputTensor = _fixedModelBuffers.Run(_onnxModel, _modeloptions!);
                     }
-                    catch (Exception ex)
+                    else
                     {
-                        Log(LogLevel.Error, $"Inference error: {ex.Message}");
-                        _ioBindingInitialized = false; // Reset IO Binding on error
+                        results = _onnxModel.Run(_reusableInputs, _outputNames, _modeloptions);
+                        outputTensor = _halfOutput ? results[0].AsTensor<Float16>() : results[0].AsTensor<float>();
                     }
+                    _lastPredictionRanInference = true;
                 }
 
                 if (outputTensor == null)
                 {
                     Log(LogLevel.Error, "Model inference returned null output tensor.", true, 2000);
-                    SaveFrame(frame);
                     return null;
                 }
 
-                // Calculate the FOV boundaries
-                float FovSize = (float)Dictionary.sliderSettings["FOV Size"];
-                float fovMinX = (IMAGE_SIZE - FovSize) / 2.0f;
-                float fovMaxX = (IMAGE_SIZE + FovSize) / 2.0f;
-                float fovMinY = (IMAGE_SIZE - FovSize) / 2.0f;
-                float fovMaxY = (IMAGE_SIZE + FovSize) / 2.0f;
+                bool sticky = AimSettings.StickyAim && _trackingActive;
+                float fovSize = Math.Clamp((float)AimSettings.FovSize, 0, IMAGE_SIZE);
+                float stickyThreshold = (float)AimSettings.StickyAimThreshold;
+                if (sticky && !_benchmarkMode && _stickyAimSelector.ExpireLock(_captureManager.LastObservationTimestamp, AimSettings.StickyAimGraceMs))
+                    ResetMotion();
+                bool hadLock = _stickyAimSelector.HasLock;
 
-                //we replaced kdtree
-                //List<double[]> KDpoints;
-                List<Prediction> KDPredictions;
-                using (Benchmark("PrepareKDTreeData")) // not really kd tree data anymore
+                float inset = 0;
+                var crosshair = new Vector2(detectionBox.Left + detectionBox.Width / 2,
+                    detectionBox.Top + detectionBox.Height / 2);
+
+                _percentX = AimSettings.UseXAxisPercentageAdjustment;
+                _percentY = AimSettings.UseYAxisPercentageAdjustment;
+                _xPercent = AimSettings.XOffsetPercent;
+                _yPercent = AimSettings.YOffsetPercent;
+                _xOffset = AimSettings.XOffset;
+                _yOffset = AimSettings.YOffset;
+                _alignment = AimSettings.AimingBoundariesAlignment;
+
+                float minConfidence = AimSettings.MinimumConfidence;
+                float decodeFloor = DecodeConfidence(sticky, hadLock, minConfidence, (float)AimSettings.StickyRescueFloorRatio);
+                List<Prediction> predictions;
+                using (Benchmark("DecodeDetections"))
                 {
-                    KDPredictions = PrepareKDTreeData(outputTensor, detectionBox, fovMinX, fovMaxX, fovMinY, fovMaxY);
+                    string selectedClass = AimSettings.TargetClass;
+
+                    predictions = PredictionFilter.CreatePredictions(
+                        outputTensor,
+                        detectionBox,
+                        IMAGE_SIZE,
+                        NUM_DETECTIONS,
+                        NUM_CLASSES,
+                        _modelClasses,
+                        decodeFloor,
+                        selectedClass,
+                        inset,
+                        IMAGE_SIZE - inset,
+                        inset,
+                        IMAGE_SIZE - inset,
+                        capturedPixels: _captureManager.CapturedPixels,
+                        nmsIouThreshold: (float)AimSettings.NmsIouThreshold, buffer: _predictionBuffer);
                 }
 
-                if (KDPredictions.Count == 0)
+                if (_benchmarkMode)
                 {
-                    SaveFrame(frame);
-                    return null;
+                    return StickyAimSelector.NearestToCenter(predictions, crosshair, _aimPoint, fovSize, minConfidence);
                 }
 
-                // i removed kd tree.
-                Prediction? bestCandidate = null;
-                double bestDistSq = double.MaxValue;
-                double center = IMAGE_SIZE / 2.0;
-
-                using (Benchmark("LinearSearch"))
+                Prediction? finalTarget;
+                using (Benchmark("SelectTarget"))
                 {
-                    foreach (var p in KDPredictions)
-                    {
-                        var dx = p.CenterXTranslated * IMAGE_SIZE - center; // or use x_center from KDpoints
-                        var dy = p.CenterYTranslated * IMAGE_SIZE - center;
-                        double d2 = dx * dx + dy * dy; // dx^2 + dy^2
-
-                        if (d2 < bestDistSq) { bestDistSq = d2; bestCandidate = p; }
-                    }
+                    finalTarget = _stickyAimSelector.SelectTarget(
+                        sticky, stickyThreshold, predictions,
+                        _captureManager.LastObservationTimestamp, crosshair, _aimPoint,
+                        AimSettings.StickyAimGraceMs, detectionBox, fovSize, minConfidence, (float)AimSettings.StickyMaxMatchCost);
+                    displayDetection = AimSettings.ShowDetectedPlayer
+                        ? _stickyAimSelector.ForDisplay(finalTarget, predictions, crosshair, _aimPoint, fovSize, minConfidence) : null;
                 }
-
-                Prediction? finalTarget = HandleStickyAim(bestCandidate, KDPredictions);
-                if (finalTarget != null)
+                if (predictions.Count != 0)
                 {
-                    UpdateDetectionBox(finalTarget, detectionBox);
-                    SaveFrame(frame, finalTarget);
-                    return finalTarget;
+                    _framesWithCandidates++;
+                    if (finalTarget == null) _framesAwaitingMatch++;
                 }
-
-                return null;
+                if (frame != null) SaveFrame(frame, outputTensor, detectionBox);
+                if (_stickyAimSelector.Acquired || (hadLock && !_stickyAimSelector.HasLock)) ResetMotion();
+                if (finalTarget != null && AimSettings.AimAssist)
+                {
+                    using var timing = Benchmark("CalculateCoordinates");
+                    var error = _aimPoint(finalTarget.ScreenBounds) - crosshair;
+                    observed = new PointF(error.X, error.Y);
+                    if (sticky && _stickyAimSelector.ObservedLockCenter() is Vector2 center)
+                        error += center - new Vector2(finalTarget.ScreenCenterX, finalTarget.ScreenCenterY);
+                    measured = new PointF(error.X, error.Y);
+                }
+                return finalTarget;
+            }
+            finally
+            {
+                results?.Dispose();
             }
         }
 
-        // sticky aim needs to be refined
-        // this is a very basic implementation of sticky aim, it will be improved in the future.
-        /// TODO: REFINE linear search to find closest target based on mouse position / current target (?)
-        /// e.g whatever is closer to the current target
-        private Prediction? HandleStickyAim(Prediction? bestCandidate, List<Prediction> KDPredictions)
+        private Rectangle CreateDetectionBox(bool useMousePosition = true)
         {
-            if (!Dictionary.toggleState["Sticky Aim"])
+            string detectionAreaType = AimSettings.DetectionAreaType;
+            System.Drawing.Point mousePosition = default;
+            bool mouseOnCurrentDisplay = false;
+
+            if (useMousePosition && detectionAreaType == "Closest to Mouse")
             {
-                _currentTarget = bestCandidate; // update anyway
-                return bestCandidate;
+                mouseOnCurrentDisplay = WinAPICaller.TryGetCursorPosition(DisplayManager.CurrentDisplay?.Bounds ?? Rect.Empty, out mousePosition);
             }
 
-            float threshold = (float)Dictionary.sliderSettings["Sticky Aim Threshold"];
-            float thresholdSqr = threshold * threshold;
+            var displayBounds = new Rectangle(
+                DisplayManager.ScreenLeft,
+                DisplayManager.ScreenTop,
+                DisplayManager.ScreenWidth,
+                DisplayManager.ScreenHeight);
 
-            if (bestCandidate == null || KDPredictions == null || KDPredictions.Count == 0)
-            {
-                if (_currentTarget != null)
-                {
-                    if (++_consecutiveFramesWithoutTarget > MAX_FRAMES_WITHOUT_TARGET)
-                    {
-                        return null;
-                    }
-
-                    // keep previous target while within grace period
-                    return _currentTarget;
-                }
-                return null;
-            }
-            // reset consecutive frames since we have a target
-            _consecutiveFramesWithoutTarget = 0;
-
-            if (_currentTarget != null)
-            {
-                Prediction? matchedTarget = null;
-                float minSqrDistance = float.MaxValue;
-
-                foreach (var candidate in KDPredictions)
-                {
-                    float sqrDistance = Distance(_currentTarget, candidate);
-                    if (sqrDistance < minSqrDistance && sqrDistance < thresholdSqr)
-                    {
-                        minSqrDistance = sqrDistance;
-                        matchedTarget = candidate;
-                    }
-                }
-
-                if (matchedTarget != null)
-                {
-                    _consecutiveFramesWithoutTarget = 0;
-                    _currentTarget = matchedTarget;
-                    return matchedTarget;
-                }
-            }
-
-            // acquire a new target
-            _currentTarget = bestCandidate;
-            return bestCandidate;
+            return CaptureTargetSelector.SelectDetectionBox(
+                detectionAreaType,
+                IMAGE_SIZE,
+                displayBounds,
+                mousePosition,
+                mouseOnCurrentDisplay);
         }
 
-        private readonly List<Prediction> _kdPredictions = new(8400);
-        private List<Prediction> PrepareKDTreeData(
-            Tensor<float> outputTensor,
-            Rectangle detectionBox,
-            float fovMinX, float fovMaxX, float fovMinY, float fovMaxY)
+        public async Task<PerformanceBenchmarkReport> RunPerformanceBenchmarkAsync(
+            IProgress<PerformanceBenchmarkProgress>? progress = null,
+            CancellationToken cancellationToken = default,
+            PerformanceGoal goal = PerformanceGoal.Balanced)
         {
-            _kdPredictions.Clear();
-            float minConfidence = (float)Dictionary.sliderSettings["AI Minimum Confidence"] / 100.0f;
-            string selectedClass = Dictionary.dropdownState["Target Class"];
-            int selectedClassId = -1;
-
-            int numDetections = _modelManager.NUM_DETECTIONS;
-            int numClasses = _modelManager.NUM_CLASSES;
-            var modelClasses = _modelManager.modelClasses;
-
-            if (selectedClass != "Best Confidence")
+            CancellationTokenSource benchmarkCancellation;
+            bool originalSizeChangePending;
+            lock (_sizeLock)
             {
-                foreach (var kv in modelClasses)
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                if (!IsLoaded || _aiLoopCancellation == null)
+                    throw new InvalidOperationException("Load a model before running the performance helper.");
+                if (_benchmarkMode) throw new InvalidOperationException("A performance benchmark is already running.");
+                benchmarkCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _aiLoopCancellation.Token);
+                originalSizeChangePending = _sizeChangePending;
+                _sizeChangePending = false;
+                _benchmarkMode = true;
+                _suppressOutputActions = true;
+            }
+            using var ownedCancellation = benchmarkCancellation;
+            cancellationToken = benchmarkCancellation.Token;
+
+            int originalImageSize = IMAGE_SIZE;
+            int originalDetections = NUM_DETECTIONS;
+            InferenceSession? originalSession = _onnxModel;
+            List<string>? originalOutputNames = _outputNames;
+            bool originalUsingGpu = _usingGpu;
+
+            int[] supportedSizes = [640, 512, 416, 320, 256, 160];
+            int[] sizes = IsDynamicModel
+                ? supportedSizes
+                    .OrderBy(size => size == originalImageSize ? 0 : 1)
+                    .ThenByDescending(size => size)
+                    .ToArray()
+                : [ModelFixedSize];
+
+            var results = new List<PerformanceBenchmarkSizeResult>(sizes.Length);
+            bool gateEntered = false;
+            Exception? benchmarkException = null;
+            Exception? restoreException = null;
+
+            try
+            {
+                await Task.Delay(80, cancellationToken).ConfigureAwait(false);
+                await _inferenceGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                gateEntered = true;
+                _stickyAimSelector.Reset();
+
+                for (int i = 0; i < sizes.Length; i++)
                 {
-                    if (kv.Value == selectedClass) { selectedClassId = kv.Key; break; }
+                    cancellationToken.ThrowIfCancellationRequested();
+                    int size = sizes[i];
+
+                    progress?.Report(new PerformanceBenchmarkProgress(
+                        i + 1,
+                        sizes.Length,
+                        size,
+                        $"Preparing {size}px model"));
+
+                    ConfigureBenchmarkImageSize(size);
+                    if (i > 0 || size != originalImageSize)
+                    {
+                        ReloadBenchmarkModelSession(originalSession);
+                    }
+
+                    progress?.Report(new PerformanceBenchmarkProgress(
+                        i + 1,
+                        sizes.Length,
+                        size,
+                        $"Warming up {size}px"));
+
+                    await RunBenchmarkWarmupAsync(
+                        cancellationToken,
+                        progress,
+                        i + 1,
+                        sizes.Length,
+                        size);
+
+                    progress?.Report(new PerformanceBenchmarkProgress(
+                        i + 1,
+                        sizes.Length,
+                        size,
+                        $"Testing {size}px"));
+
+                    PerformanceBenchmarkSizeResult result = await RunBenchmarkSampleAsync(
+                        BenchmarkSampleDuration,
+                        true,
+                        cancellationToken,
+                        progress,
+                        i + 1,
+                        sizes.Length,
+                        size,
+                        "Testing");
+
+                    results.Add(result);
+                }
+            }
+            catch (Exception ex)
+            {
+                benchmarkException = ex;
+            }
+            finally
+            {
+                try
+                {
+                    if (gateEntered)
+                    {
+                        RestoreBenchmarkState(
+                            originalImageSize,
+                            originalDetections,
+                            originalSession,
+                            originalOutputNames,
+                            originalUsingGpu);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    restoreException = ex;
+                    Log(LogLevel.Error, $"Performance helper could not restore the model session: {ex.Message}", true, 5000);
+                }
+                finally
+                {
+                    if (gateEntered)
+                    {
+                        _stickyAimSelector.Reset();
+                        _inferenceGate.Release();
+                    }
+
+                    lock (_sizeLock)
+                    {
+                        _sizeChangePending = _sizeChangePending || originalSizeChangePending;
+                        _suppressOutputActions = false;
+                        _benchmarkMode = false;
+                    }
                 }
             }
 
+            ThrowIfBenchmarkFailed(benchmarkException, restoreException);
 
-            //var KDpoints = new List<double[]>(_modelManager.NUM_DETECTIONS); // Pre-allocate with estimated capacity
-            //var KDpredictions = new List<Prediction>(numDetections);
+            var recommendations = PerformanceRecommendationBuilder.BuildChoices(
+                results,
+                originalImageSize,
+                !IsDynamicModel,
+                goal);
+            var recommendation = recommendations.Primary;
 
-            for (int i = 0; i < numDetections; i++)
-            {
-                float x_center = outputTensor[0, 0, i];
-                float y_center = outputTensor[0, 1, i];
-                float width = outputTensor[0, 2, i];
-                float height = outputTensor[0, 3, i];
+            progress?.Report(new PerformanceBenchmarkProgress(
+                sizes.Length,
+                sizes.Length,
+                recommendation.SuggestedImageSize,
+                "Complete"));
 
-                int bestClassId = 0;
-                float bestConfidence = 0f;
-
-                if (numClasses == 1)
-                {
-                    bestConfidence = outputTensor[0, 4, i];
-                }
-                else
-                {
-                    if (selectedClassId == -1)
-                    {
-                        for (int classId = 0; classId < numClasses; classId++)
-                        {
-                            float classConfidence = outputTensor[0, 4 + classId, i];
-                            if (classConfidence > bestConfidence)
-                            {
-                                bestConfidence = classConfidence;
-                                bestClassId = classId;
-                            }
-                        }
-                    }
-                    else
-                    {
-                        bestConfidence = outputTensor[0, 4 + selectedClassId, i];
-                        bestClassId = selectedClassId;
-                    }
-                }
-
-                if (bestConfidence < minConfidence) continue;
-
-                float x_min = x_center - width / 2;
-                float y_min = y_center - height / 2;
-                float x_max = x_center + width / 2;
-                float y_max = y_center + height / 2;
-
-                if (x_min < fovMinX || x_max > fovMaxX || y_min < fovMinY || y_max > fovMaxY) continue;
-
-                RectangleF rect = new(x_min, y_min, width, height);
-                Prediction prediction = new()
-                {
-                    Rectangle = rect,
-                    Confidence = bestConfidence,
-                    ClassId = bestClassId,
-                    ClassName = modelClasses.GetValueOrDefault(bestClassId, $"Class_{bestClassId}"),
-                    CenterXTranslated = x_center / IMAGE_SIZE,
-                    CenterYTranslated = y_center / IMAGE_SIZE,
-                    ScreenCenterX = detectionBox.Left + x_center,
-                    ScreenCenterY = detectionBox.Top + y_center
-                };
-
-                //KDpoints.Add(new double[] { x_center, y_center });
-                _kdPredictions.Add(prediction);
-            }
-
-            return _kdPredictions;
+            return new PerformanceBenchmarkReport(results, recommendation, !IsDynamicModel, recommendations, goal);
         }
-        private void UpdateDetectionBox(Prediction target, Rectangle detectionBox)
+
+        private static void ThrowIfBenchmarkFailed(Exception? benchmarkException, Exception? restoreException)
         {
-            float translatedXMin = target.Rectangle.X + detectionBox.Left;
-            float translatedYMin = target.Rectangle.Y + detectionBox.Top;
-            LastDetectionBox = new(translatedXMin, translatedYMin,
-                target.Rectangle.Width, target.Rectangle.Height);
+            if (restoreException != null)
+            {
+                throw new InvalidOperationException(
+                    "Performance helper could not restore the model session. Reload the model before applying settings.",
+                    restoreException);
+            }
 
-            CenterXTranslated = target.CenterXTranslated;
-            CenterYTranslated = target.CenterYTranslated;
+            if (benchmarkException != null)
+            {
+                ExceptionDispatchInfo.Capture(benchmarkException).Throw();
+            }
         }
+
+        private async Task RunBenchmarkWarmupAsync(
+            CancellationToken cancellationToken,
+            IProgress<PerformanceBenchmarkProgress>? progress,
+            int stepIndex,
+            int totalSteps,
+            int imageSize)
+        {
+            var warmupStopwatch = Stopwatch.StartNew();
+            var progressStopwatch = Stopwatch.StartNew();
+            var recentFrameTimes = new Queue<double>(BenchmarkStabilityWindow);
+            int inferenceCount = 0;
+
+            while (warmupStopwatch.Elapsed < BenchmarkWarmupMaximumDuration)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                var frameStopwatch = Stopwatch.StartNew();
+                DetectAndSelect(out _, out _, out _, useMousePosition: false);
+                frameStopwatch.Stop();
+
+                if (_lastPredictionRanInference)
+                {
+                    inferenceCount++;
+                    recentFrameTimes.Enqueue(frameStopwatch.Elapsed.TotalMilliseconds);
+                    if (recentFrameTimes.Count > BenchmarkStabilityWindow)
+                    {
+                        recentFrameTimes.Dequeue();
+                    }
+                }
+
+                if (progress != null && progressStopwatch.ElapsedMilliseconds >= 250)
+                {
+                    double requiredProgress = Math.Min(
+                        warmupStopwatch.Elapsed.TotalMilliseconds / BenchmarkWarmupMinimumDuration.TotalMilliseconds,
+                        inferenceCount / (double)BenchmarkWarmupMinimumInferences);
+                    double maxProgress = warmupStopwatch.Elapsed.TotalMilliseconds / BenchmarkWarmupMaximumDuration.TotalMilliseconds;
+                    int secondsLeft = Math.Max(0, (int)Math.Ceiling((BenchmarkWarmupMinimumDuration - warmupStopwatch.Elapsed).TotalSeconds));
+
+                    progress.Report(new PerformanceBenchmarkProgress(
+                        stepIndex,
+                        totalSteps,
+                        imageSize,
+                        $"Warming up {imageSize}px ({secondsLeft}s minimum, {inferenceCount} frames)",
+                        Math.Clamp(Math.Max(requiredProgress, maxProgress), 0, 1)));
+                    progressStopwatch.Restart();
+                }
+
+                if (warmupStopwatch.Elapsed >= BenchmarkWarmupMinimumDuration &&
+                    inferenceCount >= BenchmarkWarmupMinimumInferences &&
+                    IsBenchmarkWarmupStable(recentFrameTimes))
+                {
+                    break;
+                }
+            }
+        }
+
+        private static bool IsBenchmarkWarmupStable(IReadOnlyCollection<double> recentFrameTimes)
+        {
+            if (recentFrameTimes.Count < BenchmarkStabilityWindow)
+                return false;
+
+            double average = recentFrameTimes.Average();
+            double max = recentFrameTimes.Max();
+            return max <= Math.Max(100, average * 2.5);
+        }
+
+        private void ConfigureBenchmarkImageSize(int imageSize)
+        {
+            _currentImageSize = imageSize;
+            NUM_DETECTIONS = CalculateNumDetections(imageSize);
+            ReleaseInferenceBuffers();
+        }
+
+        private void EnsureInferenceBuffers(InferenceSession session)
+        {
+            int length = checked(3 * IMAGE_SIZE * IMAGE_SIZE);
+            if ((_reusableFloatInput?.Length ?? _reusableHalfInput?.Length) == length) return;
+
+            ReleaseInferenceBuffers();
+            var input = session.InputMetadata.First();
+            _predictionBuffer = new PredictionFilter.FrameBuffer(NUM_DETECTIONS, NUM_CLASSES, _modelClasses);
+            Type inputType = input.Value.ElementType;
+            Type outputType = session.OutputMetadata.First().Value.ElementType;
+            _halfOutput = outputType == typeof(Float16);
+            if (!_halfOutput && outputType != typeof(float))
+                throw new NotSupportedException($"Unsupported model output type {outputType.Name}.");
+
+            if (inputType == typeof(Float16)) _reusableHalfInput = Bind(new Float16[length]);
+            else if (inputType == typeof(float)) _reusableFloatInput = Bind(new float[length]);
+            else throw new NotSupportedException($"Unsupported model input type {inputType.Name}.");
+
+            Log(LogLevel.Info, $"Model precision: Input={(_reusableHalfInput != null ? "Float16" : "Float32")}, Output={(_halfOutput ? "Float16" : "Float32")}");
+
+            T[] Bind<T>(T[] buffer) where T : unmanaged
+            {
+                if (_usingGpu)
+                    _fixedModelBuffers = FixedModelBuffers.TryCreate(session, IMAGE_SIZE, buffer, [1, 4 + NUM_CLASSES, NUM_DETECTIONS]);
+                if (_fixedModelBuffers == null)
+                {
+                    var tensor = new DenseTensor<T>(buffer, new[] { 1, 3, IMAGE_SIZE, IMAGE_SIZE });
+                    _reusableInputs = [NamedOnnxValue.CreateFromTensor(input.Key, tensor)];
+                }
+                return buffer;
+            }
+        }
+
+        private void ReleaseInferenceBuffers()
+        {
+            _fixedModelBuffers?.Dispose();
+            _fixedModelBuffers = null;
+            _reusableFloatInput = null;
+            _reusableHalfInput = null;
+            _reusableInputs = null;
+            _predictionBuffer = null;
+        }
+
+        private void RestoreBenchmarkState(
+            int originalImageSize,
+            int originalDetections,
+            InferenceSession? originalSession,
+            List<string>? originalOutputNames,
+            bool originalUsingGpu)
+        {
+            InferenceSession? benchmarkSession = _onnxModel;
+            ConfigureBenchmarkImageSize(originalImageSize);
+            _onnxModel = originalSession;
+            _outputNames = originalOutputNames;
+            _usingGpu = originalUsingGpu;
+            NUM_DETECTIONS = originalDetections;
+
+            if (!ReferenceEquals(benchmarkSession, originalSession))
+            {
+                benchmarkSession?.Dispose();
+            }
+
+            if (_onnxModel == null || _outputNames == null)
+            {
+                throw new InvalidOperationException("Original model session was unavailable after benchmark.");
+            }
+        }
+
+        private void ReloadBenchmarkModelSession(InferenceSession? preservedSession)
+        {
+            InferenceSession? previousSession = _onnxModel;
+            OnnxModelLoadResult loadedModel = OnnxModelSessionFactory.Load(_modelPath, _usingGpu, IMAGE_SIZE, _sourceInputs);
+            _onnxModel = loadedModel.Session;
+            _outputNames = loadedModel.OutputNames;
+
+            if (!ReferenceEquals(previousSession, preservedSession))
+            {
+                previousSession?.Dispose();
+            }
+        }
+
+        private async Task<PerformanceBenchmarkSizeResult> RunBenchmarkSampleAsync(
+            TimeSpan duration,
+            bool collectMetrics,
+            CancellationToken cancellationToken,
+            IProgress<PerformanceBenchmarkProgress>? progress = null,
+            int stepIndex = 0,
+            int totalSteps = 0,
+            int imageSize = 0,
+            string phase = "")
+        {
+            using var sampler = new ResourceUsageSampler();
+            var sampleStopwatch = Stopwatch.StartNew();
+            var peakWindowStopwatch = Stopwatch.StartNew();
+            var progressStopwatch = Stopwatch.StartNew();
+            int frameCount = 0;
+            int peakWindowFrameCount = 0;
+            double maxFps = 0;
+
+            if (collectMetrics)
+            {
+                sampler.Start();
+            }
+
+            while (sampleStopwatch.Elapsed < duration)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var frameStopwatch = Stopwatch.StartNew();
+                DetectAndSelect(out _, out _, out _, useMousePosition: false);
+                frameStopwatch.Stop();
+                bool ranInference = _lastPredictionRanInference;
+
+                if (progress != null &&
+                    progressStopwatch.ElapsedMilliseconds >= 250 &&
+                    totalSteps > 0)
+                {
+                    double stepProgress = Math.Clamp(sampleStopwatch.Elapsed.TotalMilliseconds / duration.TotalMilliseconds, 0, 1);
+                    int secondsLeft = Math.Max(0, (int)Math.Ceiling((duration - sampleStopwatch.Elapsed).TotalSeconds));
+                    progress.Report(new PerformanceBenchmarkProgress(
+                        stepIndex,
+                        totalSteps,
+                        imageSize,
+                        $"{phase} {imageSize}px ({secondsLeft}s left)",
+                        stepProgress));
+                    progressStopwatch.Restart();
+                }
+
+                if (!collectMetrics)
+                    continue;
+
+                if (!ranInference)
+                    continue;
+
+                frameCount++;
+                peakWindowFrameCount++;
+
+                if (peakWindowStopwatch.ElapsedMilliseconds >= 500)
+                {
+                    maxFps = Math.Max(maxFps, peakWindowFrameCount / peakWindowStopwatch.Elapsed.TotalSeconds);
+                    peakWindowFrameCount = 0;
+                    peakWindowStopwatch.Restart();
+                }
+            }
+
+            if (!collectMetrics)
+            {
+                return new PerformanceBenchmarkSizeResult(
+                    IMAGE_SIZE,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    false,
+                    0);
+            }
+
+            TimeSpan sampleElapsed = sampleStopwatch.Elapsed;
+            TimeSpan peakWindowElapsed = peakWindowStopwatch.Elapsed;
+            sampleStopwatch.Stop();
+            peakWindowStopwatch.Stop();
+
+            ResourceUsageSummary resourceUsage = await sampler.FinishAsync();
+            double averageFps = CalculateBenchmarkAverageFps(frameCount, sampleElapsed);
+            if (peakWindowFrameCount > 0 && peakWindowElapsed.TotalSeconds > 0)
+            {
+                maxFps = Math.Max(maxFps, peakWindowFrameCount / peakWindowElapsed.TotalSeconds);
+            }
+
+            return new PerformanceBenchmarkSizeResult(
+                IMAGE_SIZE,
+                averageFps,
+                Math.Max(maxFps, averageFps),
+                resourceUsage.AverageCpuPercent,
+                resourceUsage.PeakCpuPercent,
+                resourceUsage.AverageGpuPercent,
+                resourceUsage.PeakGpuPercent,
+                resourceUsage.GpuAvailable,
+                frameCount);
+        }
+
+        internal static double CalculateBenchmarkAverageFps(int frameCount, TimeSpan sampleElapsed)
+        {
+            return sampleElapsed.TotalSeconds > 0
+                ? frameCount / sampleElapsed.TotalSeconds
+                : 0;
+        }
+
         #endregion AI Loop Functions
 
         #endregion AI
 
         #region Screen Capture
-        private void SaveFrame(Bitmap frame, Prediction? DoLabel = null)
+
+        private void SaveFrame(Bitmap frame, TensorBase output, Rectangle crop)
         {
-            // Only save frames if "Collect Data While Playing" is enabled
-            if (!Dictionary.toggleState["Collect Data While Playing"]) return;
+            bool label = AimSettings.AutoLabelData;
+            if (_suppressOutputActions || !AimSettings.CollectDataWhilePlaying ||
+                (AimSettings.ConstantAiTracking && !label) || !_pendingSave.IsCompleted ||
+                (DateTime.UtcNow - lastSavedTime).TotalMilliseconds < SAVE_FRAME_COOLDOWN_MS) return;
 
-            // Skip if we're in constant tracking mode (unless auto-labeling is enabled)
-            if (Dictionary.toggleState["Constant AI Tracking"] && !Dictionary.toggleState["Auto Label Data"]) return;
-
-            // Cooldown check
-            if ((DateTime.Now - lastSavedTime).TotalMilliseconds < SAVE_FRAME_COOLDOWN_MS) return;
-
-            lastSavedTime = DateTime.Now;
-            string uuid = Guid.NewGuid().ToString();
-
-            // Clone the bitmap to avoid threading issues
-            string imagePath = Path.Combine("bin", "images", $"{uuid}.jpg");
-
-            // Save synchronously to avoid "Object is currently in use elsewhere" error
-            frame.Save(imagePath, ImageFormat.Jpeg);
-
-            if (Dictionary.toggleState["Auto Label Data"] && DoLabel != null)
+            var boxes = label ? PredictionFilter.CreatePredictions(output, crop, IMAGE_SIZE,
+                NUM_DETECTIONS, NUM_CLASSES, _modelClasses, AimSettings.MinimumConfidence,
+                "Best Confidence", 0, IMAGE_SIZE, 0, IMAGE_SIZE, clipToBounds: true, capturedPixels: _captureManager.CapturedPixels,
+                nmsIouThreshold: (float)AimSettings.NmsIouThreshold) : null;
+            var ownedFrame = (Bitmap)frame.Clone();
+            lastSavedTime = DateTime.UtcNow;
+            _pendingSave = Task.Run(() =>
             {
-                var labelPath = Path.Combine("bin", "labels", $"{uuid}.txt");
-
-                float x = (DoLabel!.Rectangle.X + DoLabel.Rectangle.Width / 2) / frame.Width;
-                float y = (DoLabel!.Rectangle.Y + DoLabel.Rectangle.Height / 2) / frame.Height;
-                float width = DoLabel.Rectangle.Width / frame.Width;
-                float height = DoLabel.Rectangle.Height / frame.Height;
-
-                File.WriteAllText(labelPath, $"{DoLabel.ClassId} {x} {y} {width} {height}");
-            }
+                using (ownedFrame)
+                {
+                    string id = Guid.NewGuid().ToString();
+                    string imagePath = Path.Combine("bin", "images", id + ".jpg");
+                    string labelPath = Path.Combine("bin", "labels", id + ".txt");
+                    try
+                    {
+                        if (boxes != null)
+                            TrainingLabels.Write(labelPath, boxes, ownedFrame.Width, ownedFrame.Height);
+                        ownedFrame.Save(imagePath, ImageFormat.Jpeg);
+                    }
+                    catch (Exception ex)
+                    {
+                        Log(LogLevel.Error, $"Frame export {id} failed: {ex.Message}");
+                        try { File.Delete(imagePath); File.Delete(labelPath); }
+                        catch (Exception cleanup) { Log(LogLevel.Warning, cleanup.Message); }
+                    }
+                }
+            });
         }
+
         #endregion Screen Capture
 
+        private void StopAiLoop()
+        {
+            _isAiLoopRunning = false;
+            _aiLoopCancellation?.Cancel();
+            try { _trigger.Release(); }
+            catch (Exception ex) { Log(LogLevel.Error, $"Trigger release failed during shutdown: {ex.Message}"); }
+
+            try
+            {
+                Task? loopTask = _aiLoopTask;
+                if (loopTask != null && !loopTask.Wait(TimeSpan.FromSeconds(5)))
+                {
+                    Log(LogLevel.Warning, "AI loop is still stopping; waiting before disposing model resources.");
+                    loopTask.Wait();
+                }
+            }
+            catch (AggregateException ex) when (ex.InnerExceptions.All(inner => inner is OperationCanceledException))
+            {
+            }
+            catch (Exception ex)
+            {
+                Log(LogLevel.Warning, $"AI loop did not stop cleanly: {ex.Message}");
+            }
+            finally
+            {
+                _aiLoopCancellation?.Dispose();
+                _aiLoopCancellation = null;
+                _aiLoopTask = null;
+            }
+        }
 
         public void Dispose()
         {
-            // Signal that we're shutting down
             lock (_sizeLock)
             {
+                if (_disposed) return;
+                _disposed = true;
                 _sizeChangePending = true;
             }
 
-            // Stop the loop
-            _isAiLoopRunning = false;
+            // Loading can still be notifying WPF synchronously. Let that worker finish
+            // before tearing down resources, without blocking its dispatcher callbacks.
+            if (!InitializationTask.IsCompleted)
+            {
+                _ = InitializationTask.ContinueWith(_ => DisposeResources(), CancellationToken.None,
+                    TaskContinuationOptions.None, TaskScheduler.Default);
+                return;
+            }
+            DisposeResources();
+        }
+
+        private void DisposeResources()
+        {
+            StopAiLoop();
+            _pendingSave.GetAwaiter().GetResult();
+            // A canceled benchmark restores its original session before releasing this gate.
+            _inferenceGate.Wait();
             try
             {
-                _cts?.Cancel();
-                if (_aiLoopTask != null)
-                {
-                    _aiLoopTask.Wait(TimeSpan.FromSeconds(1));
-                }
+                PrintBenchmarks();
+                _benchmarks.Dispose();
+                _captureManager.Dispose();
+                DisposeLoadedModel();
             }
-            catch { }
-
-            // Print final benchmarks
-            PrintBenchmarks();
-
-            // Dispose DXGI objects
-            _captureManager.Dispose();
-
-            // Clean up other resources
-            _reusableInputArray = null;
-            _reusableInputs = null;
-            _reusableTensor = null;
-            _cts?.Dispose();
-
-            _modelManager.Dispose();
+            finally
+            {
+                _modeloptions?.Dispose();
+                _inferenceGate.Dispose();
+            }
         }
-    }
-    public class Prediction
-    {
-        public RectangleF Rectangle { get; set; }
-        public float Confidence { get; set; }
-        public int ClassId { get; set; } = 0;
-        public string ClassName { get; set; } = "Enemy";
-        public float CenterXTranslated { get; set; }
-        public float CenterYTranslated { get; set; }
-        public float ScreenCenterX { get; set; }  // Absolute screen position
-        public float ScreenCenterY { get; set; }
     }
 }

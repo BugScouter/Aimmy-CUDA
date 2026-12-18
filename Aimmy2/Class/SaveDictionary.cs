@@ -14,7 +14,6 @@ namespace Class
             {
                 "bin",
                 "bin\\configs",
-                "bin\\anti_recoil_configs",
                 "bin\\labels",
                 "bin\\models"
             };
@@ -85,7 +84,8 @@ namespace Class
                 {
                     if (dictionary.ContainsKey(key))
                     {
-                        dictionary[key] = value;
+                        dictionary[key] = key == "Movement Path" && (Equals(value, "Adaptive") || Equals(value, "Precision") || Equals(value, "Smooth Acceleration"))
+                            ? "Cubic Bezier" : value;
                     }
                     else if (!strict)
                     {

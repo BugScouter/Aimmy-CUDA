@@ -1,3 +1,4 @@
+using Aimmy2.AILogic;
 using Aimmy2.Class;
 using Aimmy2.Controls;
 using Aimmy2.MouseMovementLibraries.GHubSupport;
@@ -8,6 +9,7 @@ using AimmyWPF.Class;
 using Class;
 using InputLogic;
 using Other;
+using System.Globalization;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
@@ -26,7 +28,6 @@ namespace Aimmy2
         private readonly Lazy<InputBindingManager> _bindingManager = new(() => new InputBindingManager());
         private static readonly Lazy<GithubManager> _githubManager = new(() => new GithubManager());
         private readonly Lazy<UI> _uiManager = new(() => new UI());
-        private readonly Lazy<AntiRecoilManager> _arManager = new(() => new AntiRecoilManager());
         private Lazy<FileManager>? _fileManager;
 
         // Windows
@@ -53,7 +54,6 @@ namespace Aimmy2
         public static DetectedPlayerWindow DPWindow => _dpWindow.Value;
         public static GithubManager githubManager => _githubManager.Value;
         public UI uiManager => _uiManager.Value;
-        public AntiRecoilManager arManager => _arManager.Value;
 
         #endregion
 
@@ -61,13 +61,10 @@ namespace Aimmy2
         public SettingsMenuControl? SettingsMenuControlInstance { get; set; }
         internal Dictionary<string, AToggle> toggleInstances = new();
         private readonly Dictionary<string, UserControl?> _menuControls = new();
-        private readonly Dictionary<string, bool> _menuInitialized = new();
-        private UserControl? _currentControl;
         private string _currentMenu = "AimMenu";
-        private bool _currentlySwitching;
-        private ScrollViewer? CurrentScrollViewer;
         public double ActualFOV { get; set; } = 640;
         private double _currentGradientAngle;
+        private bool _performanceHelperOpen;
 
         // Menu names constant
         private static readonly string[] MenuNames = { "AimMenu", "ModelMenu", "SettingsMenu", "AboutMenu" };
@@ -100,8 +97,7 @@ namespace Aimmy2
                 LoadInitialMenu();
 
                 // Continue with the rest of initialization
-                await InitializeApplicationAsync();
-                UpdateAboutSpecs();
+                InitializeApplication();
                 ApplyThemeGradients();
                 ThemeManager.LoadMediaSettings();
             }
@@ -116,7 +112,6 @@ namespace Aimmy2
             foreach (var menu in MenuNames)
             {
                 _menuControls[menu] = null;
-                _menuInitialized[menu] = false;
             }
         }
 
@@ -131,11 +126,11 @@ namespace Aimmy2
         private void LoadInitialMenu()
         {
             LoadMenu("AimMenu");
-            UpdateSliderVisibility(uiManager);
-            _currentMenu = "AimMenu";
+            // Don't call UpdateSliderVisibility here - it would override collapsed menu states
+            // Visibility is handled by the toggle click actions when user interacts with toggles
         }
 
-        private async Task InitializeApplicationAsync()
+        private void InitializeApplication()
         {
             CheckRunningFromTemp();
 
@@ -147,27 +142,11 @@ namespace Aimmy2
 
             EnsureRequiredFiles();
 
-            // Configuration loading has been moved to Window_Loaded before menu initialization
-            // Only load specific configurations that aren't related to UI state
-            await Task.Run(() =>
-            {
-                arManager.HoldDownLoad();
-            });
-
             SetupKeybindings();
             ConfigurePropertyChangers();
             ApplyInitialSettings();
             ListenForKeybinds();
 
-            // Subscribe to display changes after everything is initialized
-            DisplayManager.DisplayChanged += OnDisplayChanged;
-        }
-
-        private void OnDisplayChanged(object? sender, DisplayChangedEventArgs e)
-        {
-
-            // Force update all windows to new display
-            DisplayManager.ForceUpdateWindows();
         }
 
         private void CheckRunningFromTemp()
@@ -226,7 +205,8 @@ namespace Aimmy2
                     (Dictionary.bindingSettings, "bin\\binding.cfg"),
                     (Dictionary.colorState, "bin\\colors.cfg"),
                     (Dictionary.filelocationState, "bin\\filelocations.cfg"),
-                    (Dictionary.dropdownState, "bin\\dropdown.cfg")
+                    (Dictionary.dropdownState, "bin\\dropdown.cfg"),
+                    (Dictionary.toggleState, "bin\\toggles.cfg")
                 };
 
                 foreach (var (dict, path) in configs)
@@ -237,9 +217,6 @@ namespace Aimmy2
 
             // Load these on UI thread since they might show notifications
             LoadConfig();
-            LoadAntiRecoilConfig();
-
-            arManager.HoldDownLoad(); // needs to be ran on ui thread or just cant be run via Task.Run -whip
             ApplyThemeColorFromConfig();
         }
 
@@ -267,9 +244,7 @@ namespace Aimmy2
             var keybinds = new[]
             {
                 "Aim Keybind", "Second Aim Keybind", "Dynamic FOV Keybind",
-                "Emergency Stop Keybind", "Model Switch Keybind",
-                "Anti Recoil Keybind", "Disable Anti Recoil Keybind",
-                "Gun 1 Key", "Gun 2 Key"
+                "Emergency Stop Keybind", "Model Switch Keybind"
             };
 
             foreach (var keybind in keybinds)
@@ -313,18 +288,15 @@ namespace Aimmy2
             }
         }
 
-        private void UpdateAboutSpecs()
+        private void UpdateAboutSpecs(AboutMenuControl aboutMenu)
         {
-            if (_menuControls["AboutMenu"] is AboutMenuControl aboutMenu)
-            {
-                aboutMenu.AboutSpecsControl.Content = "Loading system specs...";
+            aboutMenu.AboutSpecsControl.Content = "Loading system specs...";
 
-                Task.Run(() =>
-                {
-                    var specs = $"{GetProcessorName()} • {GetVideoControllerName()} • {GetFormattedMemorySize()}GB RAM";
-                    Dispatcher.Invoke(() => aboutMenu.AboutSpecsControl.Content = specs);
-                });
-            }
+            Task.Run(() =>
+            {
+                var specs = $"{GetProcessorName()} • {GetVideoControllerName()} • {GetFormattedMemorySize()}GB RAM";
+                Dispatcher.Invoke(() => aboutMenu.AboutSpecsControl.Content = specs);
+            });
         }
 
         private void ShowError(string message, Exception ex)
@@ -365,6 +337,9 @@ namespace Aimmy2
 
         private void InitializeFileManager(ModelMenuControl modelMenu)
         {
+            FileManager.ModelLoaded -= OnModelLoaded;
+            FileManager.ModelLoaded += OnModelLoaded;
+
             if (_fileManager == null)
             {
                 _fileManager = new Lazy<FileManager>(() => new FileManager(
@@ -381,6 +356,220 @@ namespace Aimmy2
                 {
                 }
             }
+        }
+
+        private void OnModelLoaded(AIManager manager)
+        {
+            if (!Dispatcher.CheckAccess())
+            {
+                Dispatcher.Invoke(() => OnModelLoaded(manager));
+                return;
+            }
+
+            if (!PerformanceHelperState.ShouldPrompt())
+            {
+                return;
+            }
+
+            ShowPerformanceHelper(manager, PerformanceHelperWindow.LaunchMode.CompactPrompt);
+        }
+
+        internal void ShowPerformanceHelper()
+        {
+            if (!Dispatcher.CheckAccess())
+            {
+                Dispatcher.Invoke(ShowPerformanceHelper);
+                return;
+            }
+
+            var manager = FileManager.AIManager;
+            if (manager == null || !manager.IsLoaded)
+            {
+                LogManager.Log(LogManager.LogLevel.Warning, "Load a model before opening the Performance Helper.", true, 3000);
+                return;
+            }
+
+            ShowPerformanceHelper(manager, PerformanceHelperWindow.LaunchMode.FullHelper);
+        }
+
+        private void ShowPerformanceHelper(AIManager manager, PerformanceHelperWindow.LaunchMode launchMode)
+        {
+            if (_performanceHelperOpen ||
+                !ReferenceEquals(FileManager.AIManager, manager) ||
+                !manager.IsLoaded)
+            {
+                return;
+            }
+
+            _performanceHelperOpen = true;
+            try
+            {
+                var helper = new PerformanceHelperWindow(this, manager, launchMode)
+                {
+                    Owner = this
+                };
+                helper.ShowDialog();
+            }
+            finally
+            {
+                _performanceHelperOpen = false;
+            }
+        }
+
+        internal async Task<bool> ChangeImageSizeAsync(string newSize)
+        {
+            if (string.IsNullOrWhiteSpace(newSize))
+                return false;
+
+            newSize = newSize.Trim();
+            if (!int.TryParse(newSize, NumberStyles.Integer, CultureInfo.InvariantCulture, out int requestedSize))
+                return false;
+
+            await FileManager.ModelOperationLock.WaitAsync();
+            FileManager.CurrentlyLoadingModel = true;
+            string? previousSize = null;
+            string? loadedModel = null;
+            string? modelPath = null;
+
+            try
+            {
+                if (FileManager.AIManager == null || Dictionary.lastLoadedModel == "N/A")
+                {
+                    Dictionary.dropdownState["Image Size"] = newSize;
+                    SettingsMenuControlInstance?.UpdateImageSizeDropdown(newSize);
+                    LogManager.Log(LogManager.LogLevel.Info, $"Image size set to {newSize}x{newSize} (no model loaded)", true, 2000);
+                    return true;
+                }
+
+                previousSize = Dictionary.dropdownState["Image Size"];
+                loadedModel = Dictionary.lastLoadedModel;
+                modelPath = Path.Combine("bin/models", loadedModel);
+                AIManager managerToReplace = FileManager.AIManager;
+                LogManager.Log(LogManager.LogLevel.Info, $"Image size changing to {newSize}");
+
+                managerToReplace.RequestSizeChange(requestedSize);
+                await Task.Delay(100);
+
+                FileManager.AIManager = null;
+                managerToReplace.Dispose();
+
+                Dictionary.dropdownState["Image Size"] = newSize;
+
+                var manager = new AIManager(modelPath);
+                bool loaded = await manager.InitializationTask;
+
+                if (loaded)
+                {
+                    FileManager.AIManager = manager;
+                    Dictionary.lastLoadedModel = loadedModel;
+                    string actualSize = AimSettings.ImageSize.ToString(CultureInfo.InvariantCulture);
+                    Dictionary.dropdownState["Image Size"] = actualSize;
+                    SettingsMenuControlInstance?.UpdateImageSizeDropdown(actualSize);
+
+                    if (actualSize == newSize)
+                    {
+                        LogManager.Log(LogManager.LogLevel.Info, $"Successfully changed image size to {actualSize}x{actualSize}", true, 2000);
+                        return true;
+                    }
+
+                    LogManager.Log(
+                        LogManager.LogLevel.Warning,
+                        $"Model loaded at {actualSize}x{actualSize}; requested {newSize}x{newSize} was not applied.",
+                        true,
+                        5000);
+                    return false;
+                }
+
+                manager.Dispose();
+                FileManager.AIManager = null;
+                Dictionary.dropdownState["Image Size"] = previousSize;
+                SettingsMenuControlInstance?.UpdateImageSizeDropdown(previousSize);
+                LogManager.Log(LogManager.LogLevel.Error, $"Model could not reload at {newSize}x{newSize}. Restoring {previousSize}x{previousSize}.", true, 5000);
+
+                var restoredManager = new AIManager(modelPath);
+                if (await restoredManager.InitializationTask)
+                {
+                    FileManager.AIManager = restoredManager;
+                    Dictionary.lastLoadedModel = loadedModel;
+                    string actualSize = AimSettings.ImageSize.ToString(CultureInfo.InvariantCulture);
+                    Dictionary.dropdownState["Image Size"] = actualSize;
+                    SettingsMenuControlInstance?.UpdateImageSizeDropdown(actualSize);
+                }
+                else
+                {
+                    restoredManager.Dispose();
+                    FileManager.AIManager = null;
+                    Dictionary.lastLoadedModel = "N/A";
+                }
+                return false;
+            }
+            catch (Exception ex)
+            {
+                if (!string.IsNullOrWhiteSpace(previousSize))
+                {
+                    Dictionary.dropdownState["Image Size"] = previousSize;
+                    SettingsMenuControlInstance?.UpdateImageSizeDropdown(previousSize);
+                }
+
+                LogManager.Log(LogManager.LogLevel.Error, $"Error changing image size: {ex.Message}", true, 5000);
+                if (FileManager.AIManager == null &&
+                    !string.IsNullOrWhiteSpace(modelPath) &&
+                    File.Exists(modelPath))
+                {
+                    try
+                    {
+                        var restoredManager = new AIManager(modelPath);
+                        if (await restoredManager.InitializationTask)
+                        {
+                            FileManager.AIManager = restoredManager;
+                            if (!string.IsNullOrWhiteSpace(loadedModel))
+                            {
+                                Dictionary.lastLoadedModel = loadedModel;
+                            }
+
+                            string actualSize = AimSettings.ImageSize.ToString(CultureInfo.InvariantCulture);
+                            Dictionary.dropdownState["Image Size"] = actualSize;
+                            SettingsMenuControlInstance?.UpdateImageSizeDropdown(actualSize);
+                        }
+                        else
+                        {
+                            restoredManager.Dispose();
+                            FileManager.AIManager = null;
+                            Dictionary.lastLoadedModel = "N/A";
+                        }
+                    }
+                    catch
+                    {
+                        Dictionary.lastLoadedModel = "N/A";
+                    }
+                }
+
+                return false;
+            }
+            finally
+            {
+                FileManager.CurrentlyLoadingModel = false;
+                FileManager.ModelOperationLock.Release();
+            }
+        }
+
+        internal async Task<bool> ApplyPerformanceRecommendationAsync(PerformanceRecommendation recommendation)
+        {
+            if (recommendation.CanChangeImageSize &&
+                recommendation.SuggestedImageSize != AimSettings.ImageSize)
+            {
+                bool changed = await ChangeImageSizeAsync(recommendation.SuggestedImageSize.ToString());
+                if (!changed)
+                    return false;
+            }
+
+            Dictionary.sliderSettings["AI FPS Limit"] = recommendation.SuggestedFpsLimit;
+            if (uiManager.S_AIFpsLimit != null)
+            {
+                uiManager.S_AIFpsLimit.Slider.Value = recommendation.SuggestedFpsLimit;
+            }
+
+            return true;
         }
 
         #endregion
@@ -413,7 +602,6 @@ namespace Aimmy2
             SaveAllConfigurations();
 
             // Clean up display manager
-            DisplayManager.DisplayChanged -= OnDisplayChanged;
             DisplayManager.Dispose();
 
             Application.Current.Shutdown();
@@ -449,7 +637,7 @@ namespace Aimmy2
 
             SaveDictionary.WriteJSON(Dictionary.sliderSettings
                 .Concat(Dictionary.dropdownState)
-                //.Where(kvp => kvp.Key != "Screen Capture Method") ? - taylor
+                //.Where(kvp => kvp.Key != "Screen Capture Method")
                 .GroupBy(kvp => kvp.Key)
                 .ToDictionary(g => g.Key, g => g
                 .First().Value));
@@ -458,7 +646,7 @@ namespace Aimmy2
             SaveDictionary.WriteJSON(Dictionary.dropdownState, "bin\\dropdown.cfg");
             SaveDictionary.WriteJSON(Dictionary.colorState, "bin\\colors.cfg");
             SaveDictionary.WriteJSON(Dictionary.filelocationState, "bin\\filelocations.cfg");
-            SaveDictionary.WriteJSON(Dictionary.AntiRecoilSettings, "bin\\anti_recoil_configs\\Default.cfg");
+            SaveDictionary.WriteJSON(Dictionary.toggleState, "bin\\toggles.cfg");
         }
 
         #endregion
@@ -467,22 +655,31 @@ namespace Aimmy2
 
         private UserControl GetOrCreateMenuControl(string menuName)
         {
-            if (_menuControls[menuName] != null)
-                return _menuControls[menuName]!;
+            if (_menuControls[menuName] is { } cached) return cached;
 
-            var newControl = menuName == "ModelMenu" && _menuControls["ModelMenu"] != null
-                ? _menuControls["ModelMenu"]!
-                : CreateMenuControl(menuName);
-
-            _menuControls[menuName] = newControl;
-
-            if (!_menuInitialized[menuName])
+            var control = CreateMenuControl(menuName);
+            switch (control)
             {
-                InitializeMenuControl(menuName, newControl);
-                _menuInitialized[menuName] = true;
+                case AimMenuControl aim:
+                    aim.Initialize(this);
+                    LoadDropdownStates();
+                    break;
+                case SettingsMenuControl settings:
+                    settings.Initialize(this);
+                    LoadDropdownStates();
+                    SettingsMenuControlInstance = settings;
+                    break;
+                case AboutMenuControl about:
+                    about.Initialize(this);
+                    UpdateAboutSpecs(about);
+                    break;
+                case ModelMenuControl models:
+                    models.Initialize(this);
+                    break;
             }
 
-            return newControl;
+            _menuControls[menuName] = control;
+            return control;
         }
 
         private UserControl CreateMenuControl(string menuName) => menuName switch
@@ -494,103 +691,34 @@ namespace Aimmy2
             _ => throw new ArgumentException($"Unknown menu: {menuName}")
         };
 
-        private void InitializeMenuControl(string menuName, UserControl control)
-        {
-            try
-            {
-                switch (control)
-                {
-                    case AimMenuControl aimMenu:
-                        aimMenu.Initialize(this);
-                        CurrentScrollViewer = aimMenu.AimMenuScrollViewer;
-                        LoadDropdownStates();
-                        break;
-
-                    case ModelMenuControl modelMenu:
-                        if (!_menuInitialized["ModelMenu"])
-                            modelMenu.Initialize(this);
-                        break;
-
-                    case SettingsMenuControl settingsMenu:
-                        settingsMenu.Initialize(this);
-                        LoadDropdownStates();
-                        SettingsMenuControlInstance = settingsMenu;
-                        break;
-
-                    case AboutMenuControl aboutMenu:
-                        aboutMenu.Initialize(this);
-                        UpdateAboutSpecs();
-                        break;
-                }
-            }
-            catch (Exception ex)
-            {
-            }
-        }
-
         private void LoadMenu(string menuName)
         {
             var control = GetOrCreateMenuControl(menuName);
-            ContentArea.Children.Clear();
-            ContentArea.Children.Add(control);
-            _currentControl = control;
-            UpdateCurrentScrollViewer(menuName, control);
+            if (control.Parent == null) ContentArea.Children.Add(control);
+            if (_menuControls.TryGetValue(_currentMenu, out var previous) && previous != control && previous != null)
+                previous.Visibility = Visibility.Collapsed;
+            control.Visibility = Visibility.Visible;
+            _currentMenu = menuName;
         }
 
-        private void UpdateCurrentScrollViewer(string menuName, UserControl control)
+        private void MenuSwitch(object sender, RoutedEventArgs e)
         {
-            CurrentScrollViewer = control switch
-            {
-                AimMenuControl aim => aim.AimMenuScrollViewer,
-                ModelMenuControl model => model.ModelMenuScrollViewer,
-                SettingsMenuControl settings => settings.SettingsMenuScrollViewer,
-                AboutMenuControl about => about.AboutMenuScrollViewer,
-                _ => CurrentScrollViewer
-            };
-        }
-
-        private async void MenuSwitch(object sender, RoutedEventArgs e)
-        {
-            if (sender is not Button { Tag: string newMenuName } ||
-                !IsValidMenu(newMenuName) ||
-                _currentlySwitching ||
-                _currentMenu == newMenuName) return;
-
-            _currentlySwitching = true;
-
+            if (sender is not Button { Tag: string menu } button ||
+                menu == _currentMenu || !_menuControls.ContainsKey(menu)) return;
             try
             {
-                Animator.ObjectShift(
-                    TimeSpan.FromMilliseconds(150), // Fade between menu buttons
-                    MenuHighlighter,
-                    MenuHighlighter.Margin,
-                    ((Button)sender).Margin);
-
-                await SwitchToMenu(newMenuName);
-                _currentMenu = newMenuName;
+                bool cached = _menuControls[menu] != null;
+                var start = System.Diagnostics.Stopwatch.GetTimestamp();
+                LoadMenu(menu);
+                MenuHighlighter.Margin = button.Margin;
+                if (Dictionary.toggleState["Debug Mode"])
+                    LogManager.Log(LogManager.LogLevel.Info,
+                        $"Opened {menu} ({(cached ? "cached" : "first visit")}) in {System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds:F2} ms");
             }
             catch (Exception ex)
             {
+                LogManager.Log(LogManager.LogLevel.Error, $"Could not open {menu}. {ex.Message}", true);
             }
-            finally
-            {
-                _currentlySwitching = false;
-            }
-        }
-
-        private bool IsValidMenu(string? menuName) =>
-            !string.IsNullOrEmpty(menuName) && _menuControls.ContainsKey(menuName!);
-
-        private async Task SwitchToMenu(string menuName)
-        {
-            if (_currentControl != null)
-            {
-                Animator.FadeOut(_currentControl);
-                await Task.Delay(150); // Fade between menu content
-            }
-
-            LoadMenu(menuName);
-            Animator.Fade(_currentControl!);
         }
 
         #endregion
@@ -626,7 +754,7 @@ namespace Aimmy2
                 ["UI TopMost"] = () => Topmost = Dictionary.toggleState[title],
                 ["StreamGuard"] = () =>
                 {
-                    StreamGuardHelper.ApplyStreamGuardToAllWindows(Dictionary.toggleState[title]);
+                    StreamGuardManager.ApplyStreamGuardToAllWindows(Dictionary.toggleState[title]);
                 },
                 ["EMA Smoothening"] = () =>
                 {
@@ -645,15 +773,19 @@ namespace Aimmy2
         {
             bool useYPercent = Dictionary.toggleState["Y Axis Percentage Adjustment"];
             bool useXPercent = Dictionary.toggleState["X Axis Percentage Adjustment"];
-            bool thresholdEnabled = Dictionary.toggleState["Sticky Aim"];
 
-            uiManager.S_StickyAimThreshold.Visibility = thresholdEnabled ? Visibility.Visible : Visibility.Collapsed;
+            // Null checks in case AimMenu hasn't been loaded yet
+            UpdateStickySliderVisibility(uiManager);
 
-            uiManager.S_YOffset.Visibility = useYPercent ? Visibility.Collapsed : Visibility.Visible;
-            uiManager.S_YOffsetPercent.Visibility = useYPercent ? Visibility.Visible : Visibility.Collapsed;
+            if (uiManager.S_YOffset != null)
+                uiManager.S_YOffset.Visibility = useYPercent ? Visibility.Collapsed : Visibility.Visible;
+            if (uiManager.S_YOffsetPercent != null)
+                uiManager.S_YOffsetPercent.Visibility = useYPercent ? Visibility.Visible : Visibility.Collapsed;
 
-            uiManager.S_XOffset.Visibility = useXPercent ? Visibility.Collapsed : Visibility.Visible;
-            uiManager.S_XOffsetPercent.Visibility = useXPercent ? Visibility.Visible : Visibility.Collapsed;
+            if (uiManager.S_XOffset != null)
+                uiManager.S_XOffset.Visibility = useXPercent ? Visibility.Collapsed : Visibility.Visible;
+            if (uiManager.S_XOffsetPercent != null)
+                uiManager.S_XOffsetPercent.Visibility = useXPercent ? Visibility.Visible : Visibility.Collapsed;
         }
 
         private Visibility GetToggleVisibility(string title, bool collapsed = false) =>
@@ -726,11 +858,7 @@ namespace Aimmy2
             {
                 ["Model Switch Keybind"] = HandleModelSwitch,
                 ["Dynamic FOV Keybind"] = () => ApplyDynamicFOV(true),
-                ["Emergency Stop Keybind"] = HandleEmergencyStop,
-                ["Anti Recoil Keybind"] = () => HandleAntiRecoil(true),
-                ["Disable Anti Recoil Keybind"] = DisableAntiRecoil,
-                ["Gun 1 Key"] = () => LoadGunConfig("Gun 1 Config"),
-                ["Gun 2 Key"] = () => LoadGunConfig("Gun 2 Config")
+                ["Emergency Stop Keybind"] = HandleEmergencyStop
             };
 
             handlers.GetValueOrDefault(bindingId)?.Invoke();
@@ -740,8 +868,7 @@ namespace Aimmy2
         {
             var handlers = new Dictionary<string, Action>
             {
-                ["Dynamic FOV Keybind"] = () => ApplyDynamicFOV(false),
-                ["Anti Recoil Keybind"] = () => HandleAntiRecoil(false)
+                ["Dynamic FOV Keybind"] = () => ApplyDynamicFOV(false)
             };
 
             handlers.GetValueOrDefault(bindingId)?.Invoke();
@@ -778,33 +905,16 @@ namespace Aimmy2
             Dictionary.sliderSettings["FOV Size"] = targetSize;
             AnimateFOVSize(targetSize);
         }
-        /* Old
-        private void ApplyDynamicFOV(bool apply)
-        {
-            if (!Dictionary.toggleState["Dynamic FOV"]) return;
-
-            var targetSize = apply ? Convert.ToDouble(Dictionary.sliderSettings["Dynamic FOV Size"]) : ActualFOV;
-            Dictionary.sliderSettings["FOV Size"] = targetSize;
-
-            AnimateFOVSize(targetSize);
-        }
-        */
         private void AnimateFOVSize(double targetSize)
         {
             var duration = TimeSpan.FromMilliseconds(500);
-            Animator.WidthShift(duration, FOVWindow.Circle, FOVWindow.Circle.ActualWidth, targetSize);
-            Animator.HeightShift(duration, FOVWindow.Circle, FOVWindow.Circle.ActualHeight, targetSize);
-            Animator.WidthShift(duration, FOVWindow.RectangleShape, FOVWindow.RectangleShape.ActualWidth, targetSize);
-            Animator.HeightShift(duration, FOVWindow.RectangleShape, FOVWindow.RectangleShape.ActualHeight, targetSize);
+            var dpi = VisualTreeHelper.GetDpi(FOVWindow);
+            double width = targetSize / dpi.DpiScaleX, height = targetSize / dpi.DpiScaleY;
+            Animator.WidthShift(duration, FOVWindow.Circle, FOVWindow.Circle.ActualWidth, width);
+            Animator.HeightShift(duration, FOVWindow.Circle, FOVWindow.Circle.ActualHeight, height);
+            Animator.WidthShift(duration, FOVWindow.RectangleShape, FOVWindow.RectangleShape.ActualWidth, width);
+            Animator.HeightShift(duration, FOVWindow.RectangleShape, FOVWindow.RectangleShape.ActualHeight, height);
         }
-        /* Old
-        private void AnimateFOVSize(double targetSize)
-        {
-            var duration = TimeSpan.FromMilliseconds(500);
-            Animator.WidthShift(duration, FOVWindow.Circle, FOVWindow.Circle.ActualWidth, targetSize);
-            Animator.HeightShift(duration, FOVWindow.Circle, FOVWindow.Circle.ActualHeight, targetSize);
-        }
-        */
         private void HandleEmergencyStop()
         {
             var features = new[] { "Aim Assist", "Constant AI Tracking", "Auto Trigger" };
@@ -819,43 +929,6 @@ namespace Aimmy2
             LogManager.Log(LogManager.LogLevel.Info, "[Emergency Stop Keybind] Disabled all AI features.", true);
         }
 
-        private void HandleAntiRecoil(bool start)
-        {
-            if (!Dictionary.toggleState["Anti Recoil"]) return;
-
-            if (start)
-            {
-                arManager.IndependentMousePress = 0;
-                arManager.HoldDownTimer.Start();
-            }
-            else
-            {
-                arManager.HoldDownTimer.Stop();
-                arManager.IndependentMousePress = 0;
-            }
-        }
-
-        private void DisableAntiRecoil()
-        {
-            if (!Dictionary.toggleState["Anti Recoil"]) return;
-
-            Dictionary.toggleState["Anti Recoil"] = false;
-            UpdateToggleUI(uiManager.T_AntiRecoil!, false);
-
-            LogManager.Log(LogManager.LogLevel.Info, "[Disable Anti Recoil Keybind] Disabled Anti-Recoil.", true);
-        }
-
-        private void LoadGunConfig(string configKey)
-        {
-            if (Dictionary.toggleState["Enable Gun Switching Keybind"])
-            {
-                if (Dictionary.filelocationState.TryGetValue(configKey, out var configPath))
-                {
-                    LoadAntiRecoilConfig(configPath.ToString(), true);
-                }
-            }
-        }
-
         #endregion
 
         #region UI Effects
@@ -864,8 +937,7 @@ namespace Aimmy2
         {
             if (!Dictionary.toggleState["Mouse Background Effect"]) return;
 
-            var mousePosition = WinAPICaller.GetCursorPosition();
-            var translatedMousePos = PointFromScreen(new Point(mousePosition.X, mousePosition.Y));
+            var translatedMousePos = e.GetPosition(MainBorder);
 
             var targetAngle = Math.Atan2(
                 translatedMousePos.Y - (MainBorder.ActualHeight * 0.5),
@@ -895,87 +967,33 @@ namespace Aimmy2
 
         private void LoadDropdownStates()
         {
+            RestoreCommonDropdowns();
+            uiManager.D_ScreenCaptureMethod?.RestoreSelection();
+            uiManager.D_ExecutionProvider?.RestoreSelection();
+            UpdatePredictionSliderVisibility();
+            UpdateAimAssistSliderVisibility();
+            UpdateAimConfigSliderVisibility();
+        }
 
-            var dropdownConfigs = new[]
-            {
-                // AimMenu dropdowns
-                (uiManager.D_PredictionMethod, "Prediction Method", new Dictionary<string, int>
-                {
-                    ["Kalman Filter"] = 0,
-                    ["Shall0e's Prediction"] = 1,
-                    ["wisethef0x's EMA Prediction"] = 2
-                }),
-                (uiManager.D_DetectionAreaType, "Detection Area Type", new Dictionary<string, int>
-                {
-                    ["Closest to Center Screen"] = 0,
-                    ["Closest to Mouse"] = 1
-                }),
-                (uiManager.D_AimingBoundariesAlignment, "Aiming Boundaries Alignment", new Dictionary<string, int>
-                {
-                    ["Center"] = 0,
-                    ["Top"] = 1,
-                    ["Bottom"] = 2
-                }),
-                // SettingsMenu dropdowns
-                (uiManager.D_MouseMovementMethod, "Mouse Movement Method", new Dictionary<string, int>
-                {
-                    ["Mouse Event"] = 0,
-                    ["SendInput"] = 1,
-                    ["LG HUB"] = 2,
-                    ["Razer Synapse (Require Razer Peripheral)"] = 3,
-                    ["ddxoft Virtual Input Driver"] = 4
-                }),
-                (uiManager.D_ScreenCaptureMethod, "Screen Capture Method", new Dictionary<string, int>
-                {
-                    ["DirectX"] = 0,
-                    ["GDI+"] = 1
-                }),
-                (uiManager.D_ExecutionProvider, "Execution Provider", new Dictionary<string, int>
-                {
-                    ["CUDA"] = 0,
-                    ["TensorRT"] = 1,
-                    ["CPU"] = 2
-                }),
-                (uiManager.D_ImageSize, "Image Size", new Dictionary<string, int>
-                {
-                    ["640"] = 0,
-                    ["512"] = 1,
-                    ["416"] = 2,
-                    ["320"] = 3,
-                    ["256"] = 4,
-                    ["160"] = 5
-                }),
-            };
-
-            foreach (var (dropdown, key, mappings) in dropdownConfigs)
-            {
-                if (dropdown == null)
-                {
-                    continue;
-                }
-
-                if (Dictionary.dropdownState.TryGetValue(key, out var value))
-                {
-                    var stringValue = value?.ToString() ?? "";
-
-                    if (mappings.TryGetValue(stringValue, out int index))
-                    {
-                        dropdown.DropdownBox.SelectedIndex = index;
-                    }
-                    else
-                    {
-                        LogManager.Log(LogManager.LogLevel.Warning, $"No mapping found for '{stringValue}' in '{key}' dropdown.");
-                    }
-                }
-            }
+        internal static void ApplyConfigLoadDefaults(IDictionary<string, dynamic> sliderSettings)
+        {
+            sliderSettings["AI FPS Limit"] = 0;
+            sliderSettings["Sticky Aim Grace"] = StickyAimSelector.DefaultGraceMilliseconds;
+            sliderSettings["Lock Strictness"] = StickyAimSelector.DefaultMaxMatchCost;
+            sliderSettings["Lock Rescue Confidence"] = AimSettings.DefaultRescueRatio;
+            sliderSettings["NMS IoU Threshold"] = PredictionFilter.DefaultNmsIou;
         }
 
         private void LoadConfig(string path = "bin\\configs\\Default.cfg", bool loading_from_configlist = false)
         {
+            ApplyConfigLoadDefaults(Dictionary.sliderSettings);
             SaveDictionary.LoadJSON(Dictionary.sliderSettings, path);
+            Dictionary.sliderSettings["Lock Strictness"] = AimSettings.StickyMaxMatchCost;
+            Dictionary.sliderSettings["Lock Rescue Confidence"] = AimSettings.StickyRescueFloorRatio;
+            Dictionary.sliderSettings["NMS IoU Threshold"] = AimSettings.NmsIouThreshold;
             SaveDictionary.LoadJSON(Dictionary.dropdownState, path);
 
-            if (!loading_from_configlist || _menuControls["AimMenu"] == null || !_menuInitialized["AimMenu"])
+            if (!loading_from_configlist || _menuControls["AimMenu"] == null)
                 return;
 
             try
@@ -1008,18 +1026,24 @@ namespace Aimmy2
         {
             var sliderConfigs = new[]
             {
-                ("Fire Rate", uiManager.S_FireRate, 1.0),
                 ("FOV Size", uiManager.S_FOVSize, 640.0),
                 ("Mouse Sensitivity (+/-)", uiManager.S_MouseSensitivity, 0.8),
+                ("AI FPS Limit", uiManager.S_AIFpsLimit, 0.0),
                 ("Mouse Jitter", uiManager.S_MouseJitter, 0.0),
                 ("Sticky Aim Threshold", uiManager.S_StickyAimThreshold, 50),
+                ("Sticky Aim Grace", uiManager.S_StickyAimGrace, StickyAimSelector.DefaultGraceMilliseconds),
+                ("Lock Strictness", uiManager.S_LockStrictness, StickyAimSelector.DefaultMaxMatchCost),
+                ("Lock Rescue Confidence", uiManager.S_LockRescueConfidence, AimSettings.DefaultRescueRatio),
                 ("EMA Smoothening", uiManager.S_EMASmoothing, 0.5),
                 ("Y Offset (Up/Down)", uiManager.S_YOffset, 0.0),
                 ("X Offset (Left/Right)", uiManager.S_XOffset, 0.0),
                 ("Y Offset (%)", uiManager.S_YOffsetPercent, 0.0),
                 ("X Offset (%)", uiManager.S_XOffsetPercent, 0.0),
                 ("Auto Trigger Delay", uiManager.S_AutoTriggerDelay, 0.25),
-                ("AI Minimum Confidence", uiManager.S_AIMinimumConfidence, 50.0)
+                ("AI Minimum Confidence", uiManager.S_AIMinimumConfidence, 50.0),
+                ("Kalman Lead Time", uiManager.S_KalmanLeadTime, 0.10),
+                ("WiseTheFox Lead Time", uiManager.S_WiseTheFoxLeadTime, 0.15),
+                ("Shalloe Lead Multiplier", uiManager.S_ShalloeLeadMultiplier, 3.0)
             };
 
             ApplySliderValues(sliderConfigs, Dictionary.sliderSettings);
@@ -1028,121 +1052,86 @@ namespace Aimmy2
 
         private void ApplyConfigToDropdowns()
         {
-            var dropdownConfigs = new[]
-            {
-
-                ("Prediction Method", uiManager.D_PredictionMethod, new Dictionary<string, int>
-                {
-                    ["Kalman Filter"] = 0,
-                    ["Shall0e's Prediction"] = 1,
-                    ["wisethef0x's EMA Prediction"] = 2
-                }),
-
-                ("Detection Area Type", uiManager.D_DetectionAreaType, new Dictionary<string, int>
-                {
-                    ["Closest to Center Screen"] = 0,
-                    ["Closest to Mouse"] = 1
-                }),
-
-                ("Aiming Boundaries Alignment", uiManager.D_AimingBoundariesAlignment, new Dictionary<string, int>
-                {
-                    ["Center"] = 0,
-                    ["Top"] = 1,
-                    ["Bottom"] = 2
-                }),
-
-                ("Mouse Movement Method", uiManager.D_MouseMovementMethod, new Dictionary<string, int>
-                {
-                    ["Mouse Event"] = 0,
-                    ["SendInput"] = 1,
-                    ["LG HUB"] = 2,
-                    ["Razer Synapse (Require Razer Peripheral)"] = 3,
-                    ["ddxoft Virtual Input Driver"] = 4
-                }),
-
-                ("Movement Path", uiManager.D_MovementPath, new Dictionary<string, int>
-                {
-                    ["Cubic Bezier"] = 0,
-                    ["Exponential"] = 1,
-                    ["Linear"] = 2,
-                    ["Adaptive"] = 3,
-                    ["Perlin Noise"] = 4
-                }),
-
-                ("Tracer Position", uiManager.D_TracerPosition, new Dictionary<string, int>
-                {
-                    ["Bottom"] = 0,
-                    ["Middle"] = 1,
-                    ["Top"] = 2,
-                }),
-
-                ("Target Class", uiManager.D_TargetClass, new Dictionary<string, int>
-                {
-                    ["Best Confidence"] = 0,
-                })
-            };
-
-            ApplyDropdownValues(dropdownConfigs, Dictionary.dropdownState);
+            RestoreCommonDropdowns();
+            uiManager.D_MovementPath?.RestoreSelection();
+            uiManager.D_TracerPosition?.RestoreSelection();
+            uiManager.D_TargetClass?.RestoreSelection();
+            UpdatePredictionSliderVisibility();
         }
 
-        public void LoadAntiRecoilConfig(string path = "bin\\anti_recoil_configs\\Default.cfg", bool loading_outside_startup = false)
+        public void UpdatePredictionSliderVisibility()
         {
-            try
+            // Hide all prediction sliders first
+            if (uiManager.S_KalmanLeadTime != null)
+                uiManager.S_KalmanLeadTime.Visibility = Visibility.Collapsed;
+            if (uiManager.S_WiseTheFoxLeadTime != null)
+                uiManager.S_WiseTheFoxLeadTime.Visibility = Visibility.Collapsed;
+            if (uiManager.S_ShalloeLeadMultiplier != null)
+                uiManager.S_ShalloeLeadMultiplier.Visibility = Visibility.Collapsed;
+
+            // Don't show sliders if Predictions section is collapsed
+            if (Dictionary.minimizeState.TryGetValue("Predictions", out var collapsed) && collapsed == true)
+                return;
+
+            // Get selected method from actual dropdown selection
+            var selectedItem = uiManager.D_PredictionMethod?.DropdownBox?.SelectedItem as ComboBoxItem;
+            string selectedMethod = selectedItem?.Content?.ToString() ?? "";
+
+            // Show only the relevant slider based on selected method
+            switch (selectedMethod)
             {
-                // Ensure directory exists
-                string? directory = Path.GetDirectoryName(path);
-                if (!string.IsNullOrEmpty(directory) && !Directory.Exists(directory))
-                {
-                    Directory.CreateDirectory(directory);
-                }
-
-                if (!File.Exists(path))
-                {
-                    // Create default config file
-                    SaveDictionary.WriteJSON(Dictionary.AntiRecoilSettings, path);
-
-                    // Only show notification if not during startup
-                    if (loading_outside_startup)
-                    {
-                        LogManager.Log(LogManager.LogLevel.Info, "[Anti Recoil] Created default config.", true);
-                    }
-                    return;
-                }
-
-                SaveDictionary.LoadJSON(Dictionary.AntiRecoilSettings, path);
-
-                if (!loading_outside_startup || _menuControls["AimMenu"] == null || !_menuInitialized["AimMenu"])
-                    return;
-
-                ApplyAntiRecoilConfig();
-
-                // Only show notification if not during startup
-                if (loading_outside_startup)
-                {
-                    LogManager.Log(LogManager.LogLevel.Info, $"[Anti Recoil] Loaded \"{path}\"", true);
-                }
-            }
-            catch (Exception e)
-            {
-                // Only show error if not during startup
-                if (loading_outside_startup)
-                {
-                    LogManager.Log(LogManager.LogLevel.Error, $"Error loading anti-recoil config: {e.Message}", true);
-                }
+                case "Kalman Filter":
+                    if (uiManager.S_KalmanLeadTime != null)
+                        uiManager.S_KalmanLeadTime.Visibility = Visibility.Visible;
+                    break;
+                case "Shall0e's Prediction":
+                    if (uiManager.S_ShalloeLeadMultiplier != null)
+                        uiManager.S_ShalloeLeadMultiplier.Visibility = Visibility.Visible;
+                    break;
+                case "wisethef0x's EMA Prediction":
+                    if (uiManager.S_WiseTheFoxLeadTime != null)
+                        uiManager.S_WiseTheFoxLeadTime.Visibility = Visibility.Visible;
+                    break;
             }
         }
 
-        private void ApplyAntiRecoilConfig()
-        {
-            var sliderConfigs = new[]
-            {
-                ("Hold Time", uiManager.S_HoldTime, 0.0),
-                ("Fire Rate", uiManager.S_FireRate, 1.0),
-                ("Y Recoil (Up/Down)", uiManager.S_YAntiRecoilAdjustment, 0.0),
-                ("X Recoil (Left/Right)", uiManager.S_XAntiRecoilAdjustment, 0.0)
-            };
+        public void UpdateAimAssistSliderVisibility() => UpdateStickySliderVisibility(uiManager);
 
-            ApplySliderValues(sliderConfigs, Dictionary.AntiRecoilSettings);
+        private static void UpdateStickySliderVisibility(UI uiManager)
+        {
+            bool collapsed = Dictionary.minimizeState.TryGetValue("Aim Assist", out var value) && value == true;
+            var visibility = !collapsed && Dictionary.toggleState["Sticky Aim"] ? Visibility.Visible : Visibility.Collapsed;
+            if (uiManager.S_StickyAimThreshold != null) uiManager.S_StickyAimThreshold.Visibility = visibility;
+            if (uiManager.S_StickyAimGrace != null) uiManager.S_StickyAimGrace.Visibility = visibility;
+            if (uiManager.S_LockStrictness != null) uiManager.S_LockStrictness.Visibility = visibility;
+            if (uiManager.S_LockRescueConfidence != null) uiManager.S_LockRescueConfidence.Visibility = visibility;
+        }
+
+        public void UpdateAimConfigSliderVisibility()
+        {
+            // Don't show sliders if Aim Config section is collapsed
+            if (Dictionary.minimizeState.TryGetValue("Aim Config", out var collapsed) && collapsed == true)
+            {
+                if (uiManager.S_YOffset != null) uiManager.S_YOffset.Visibility = Visibility.Collapsed;
+                if (uiManager.S_YOffsetPercent != null) uiManager.S_YOffsetPercent.Visibility = Visibility.Collapsed;
+                if (uiManager.S_XOffset != null) uiManager.S_XOffset.Visibility = Visibility.Collapsed;
+                if (uiManager.S_XOffsetPercent != null) uiManager.S_XOffsetPercent.Visibility = Visibility.Collapsed;
+                return;
+            }
+
+            // Y Axis: Show pixel offset when toggle is OFF, percentage offset when toggle is ON
+            bool yPercentEnabled = Dictionary.toggleState["Y Axis Percentage Adjustment"];
+            if (uiManager.S_YOffset != null)
+                uiManager.S_YOffset.Visibility = yPercentEnabled ? Visibility.Collapsed : Visibility.Visible;
+            if (uiManager.S_YOffsetPercent != null)
+                uiManager.S_YOffsetPercent.Visibility = yPercentEnabled ? Visibility.Visible : Visibility.Collapsed;
+
+            // X Axis: Show pixel offset when toggle is OFF, percentage offset when toggle is ON
+            bool xPercentEnabled = Dictionary.toggleState["X Axis Percentage Adjustment"];
+            if (uiManager.S_XOffset != null)
+                uiManager.S_XOffset.Visibility = xPercentEnabled ? Visibility.Collapsed : Visibility.Visible;
+            if (uiManager.S_XOffsetPercent != null)
+                uiManager.S_XOffsetPercent.Visibility = xPercentEnabled ? Visibility.Visible : Visibility.Collapsed;
         }
 
         private void ApplySliderValues((string key, ASlider? slider, double defaultValue)[] configs, Dictionary<string, dynamic> source)
@@ -1160,23 +1149,13 @@ namespace Aimmy2
             }
         }
 
-        private void ApplyDropdownValues((string key, ADropdown? dropdown, Dictionary<string, int> mappings)[] configs, Dictionary<string, dynamic> source)
+        private void RestoreCommonDropdowns()
         {
-            foreach (var (key, dropdown, mappings) in configs)
-            {
-                if (dropdown != null && source.TryGetValue(key, out var value))
-                {
-                    var stringValue = value?.ToString() ?? "";
-                    if (mappings.TryGetValue(stringValue, out int index))
-                    {
-                        dropdown.DropdownBox.SelectedIndex = index;
-                    }
-                    else
-                    {
-                        LogManager.Log(LogManager.LogLevel.Warning, $"No mapping found for '{stringValue}' in '{key}' dropdown.");
-                    }
-                }
-            }
+            uiManager.D_PredictionMethod?.RestoreSelection();
+            uiManager.D_DetectionAreaType?.RestoreSelection();
+            uiManager.D_AimingBoundariesAlignment?.RestoreSelection();
+            uiManager.D_MouseMovementMethod?.RestoreSelection();
+            uiManager.D_ImageSize?.RestoreSelection();
         }
 
         #endregion
@@ -1193,27 +1172,6 @@ namespace Aimmy2
 
         #endregion
 
-        #region Unimplemented Methods (For Controls)
-
-        public AToggle AddToggle(StackPanel panel, string title) =>
-            throw new NotImplementedException("Use control's internal implementation");
-
-        public AKeyChanger AddKeyChanger(StackPanel panel, string title, string keybind) =>
-            throw new NotImplementedException("Use control's internal implementation");
-
-        public AColorChanger AddColorChanger(StackPanel panel, string title) =>
-            throw new NotImplementedException("Use control's internal implementation");
-
-        public ASlider AddSlider(StackPanel panel, string title, string label, double frequency, double buttonsteps, double min, double max, bool For_Anti_Recoil = false) =>
-            throw new NotImplementedException("Use control's internal implementation");
-
-        public ADropdown AddDropdown(StackPanel panel, string title) =>
-            throw new NotImplementedException("Use control's internal implementation");
-
-        public AFileLocator AddFileLocator(StackPanel panel, string title, string filter = "All files (*.*)|*.*", string DLExtension = "") =>
-            throw new NotImplementedException("Use control's internal implementation");
-
-        #endregion
     }
 
     #region Extension Methods
